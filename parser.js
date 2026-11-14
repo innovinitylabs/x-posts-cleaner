@@ -1,0 +1,28 @@
+(function (root) {
+  function parseArchiveText(source, kind) {
+    if (typeof source !== "string" || !source.trim()) throw new Error("The selected file is empty.");
+    // Twitter exports wrap JSON in assignments such as window.YTD.tweets.part0 = [...];
+    const first = source.indexOf("[");
+    const obj = source.indexOf("{");
+    const start = first < 0 ? obj : obj < 0 ? first : Math.min(first, obj);
+    if (start < 0) throw new Error("No JSON array or object was found in this file.");
+    let parsed;
+    try { parsed = JSON.parse(source.slice(start).trim().replace(/;\s*$/, "")); }
+    catch (e) { throw new Error("Could not parse the archive JSON: " + e.message); }
+    const rows = Array.isArray(parsed) ? parsed : Array.isArray(parsed.tweets) ? parsed.tweets : Array.isArray(parsed.likes) ? parsed.likes : null;
+    if (!rows) throw new Error("Expected a Twitter archive array, for example window.YTD.tweets.part0 = [...].");
+    const seen = new Set(), records = [];
+    for (const row of rows) {
+      const data = row && (row.tweet || row.like || row);
+      if (!data || typeof data !== "object") continue;
+      const id = String(data.id_str || data.id || data.tweetId || "").trim();
+      if (!/^\d{5,25}$/.test(id) || seen.has(id)) continue;
+      seen.add(id);
+      records.push({ id, kind: kind || (row.like ? "like" : "tweet") });
+    }
+    if (!records.length) throw new Error("No valid post IDs were found. Choose tweets.js or like.js from the extracted X archive.");
+    return records;
+  }
+  if (typeof module !== "undefined") module.exports = { parseArchiveText };
+  root.ArchiveParser = { parseArchiveText };
+})(typeof globalThis !== "undefined" ? globalThis : this);

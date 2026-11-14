@@ -1,0 +1,37 @@
+# X Archive Cleaner (Chrome Manifest V3)
+
+This extension processes archive IDs one at a time in the open X website. It interacts with visible page controls only. It does not call private X APIs or send deletion requests. **Dry run is on by default.** Review the current live page state during dry run before choosing live mode.
+
+## What it does
+
+- Imports Twitter archive `tweets.js` and `like.js` JavaScript assignment files and deduplicates IDs.
+- Opens each post at `x.com/i/web/status/{id}`. A like archive entry may refer to someone else’s post; that never makes the post eligible for deletion.
+- Checks live like and repost controls before acting. In live mode it unlikes active likes, undoes active reposts, then deletes only when the visible author link matches the account username.
+- Verifies each action in the page before moving forward. Missing or ambiguous controls are skipped or stop the run safely.
+- Stores the queue, current position, counts, and recent activity in Chrome local extension storage.
+- Supports pause, resume, and stop. Waits a random number of seconds within the configured range between items, and takes an additional random 5–15 minute break after each 50 completed items.
+- Stops on detected rate limit or security challenge messages. Handle any prompt manually in X; the extension does not attempt to bypass it.
+
+X can change its page controls at any time. If controls are missing or action verification fails, the extension stops or skips rather than guessing. This cannot guarantee that X will not restrict an account.
+
+## Install in Chrome
+
+1. Download or copy this `x-archive-cleaner` folder to a stable location.
+2. Open `chrome://extensions`.
+3. Turn on **Developer mode**.
+4. Choose **Load unpacked** and select the `x-archive-cleaner` folder.
+5. Sign into the intended X account in a normal Chrome tab. Pin the extension if convenient.
+
+## Use
+
+1. Open the extension popup and choose `tweets.js`; optionally also choose `like.js`.
+2. Enter the account username without `@`. The archive is parsed locally in the popup; its contents are saved only in this browser's extension storage.
+3. Keep **Dry run** on and choose **Start**. Inspect the Activity log and the X tab to confirm the account, IDs, and detected states look right.
+4. For changes, stop the dry run, uncheck **Dry run**, and start again. Select the actions you want and leave the conservative randomized delays in place.
+5. Use Pause, Resume, or Stop from the popup. The current queue position is saved. If processing halts on a challenge or rate limit, review the X page manually before resuming.
+
+The latest imported archive and processing state remain in local Chrome extension storage until cleared by removing the extension or clearing its storage in Chrome. The extension does not upload archive contents.
+
+## Archive format checked for this build
+
+The supplied files use wrappers `window.YTD.tweets.part0 = [...]` and `window.YTD.like.part0 = [...]`. The `tweets.js` file contains 9,413 unique IDs; `like.js` contains 25,473 unique IDs. Importing both makes a deduplicated combined queue. Files under the ChatGPT project's `sources/` folder are not modified.
