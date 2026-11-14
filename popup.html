@@ -1,8 +1,62 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>X Archive Cleaner</title><link rel="stylesheet" href="popup.css"></head><body><main>
-<header><div><h1>X Archive Cleaner</h1><p>Work through posts using X’s own page controls.</p></div><span id="status" class="badge">Idle</span></header>
-<section class="card"><h2>1. Import archive data</h2><div class="row"><label class="file">Choose tweets.js<input id="tweetsFile" type="file" accept=".js,.json,text/plain,application/json"></label><label class="file secondary">Choose like.js<input id="likesFile" type="file" accept=".js,.json,text/plain,application/json"></label></div><p class="hint" id="importInfo">Import either or both files. IDs are deduplicated.</p></section>
-<section class="card"><h2>2. Review settings</h2><label>Account username<input id="username" autocomplete="off" placeholder="Enter your X username"></label><div class="checks"><label><input id="unlike" type="checkbox" checked> Unlike posts currently liked</label><label><input id="undo" type="checkbox" checked> Undo reposts currently active</label><label><input id="delete" type="checkbox" checked> Delete posts only when account ownership is verified</label></div><label class="dry"><input id="dryRun" type="checkbox" checked> Dry run (recommended first; no changes)</label><div class="tabmode"><strong>Archive navigation</strong><label><input type="radio" name="tabMode" id="reuseTab" checked> Reuse the current X tab</label><label><input type="radio" name="tabMode" id="newTab"> Use a dedicated X tab</label></div><div class="row delay"><label>Minimum wait (seconds)<input id="minDelay" type="number" min="30" max="3600" value="30"></label><label>Maximum wait (seconds)<input id="maxDelay" type="number" min="30" max="7200" value="90"></label></div></section>
-<section class="card"><h2>Also clean what is already loaded on X</h2><p class="hint">Scans the open timeline/profile, then scrolls through posts as X loads them. It does not open archive links.</p><button id="cleanLoaded" class="secondaryButton">Clean loaded posts on this page</button></section>
-<section class="card"><div class="progressline"><h2>Progress</h2><span id="counter">0 / 0</span></div><progress id="progress" value="0" max="1"></progress><p id="counts" class="hint">No items processed</p><div class="buttons"><button id="start" class="primary">Start</button><button id="pause">Pause</button><button id="resume">Resume</button><button id="stop" class="danger">Stop</button></div><p id="notice" class="notice" role="status"></p></section>
-<section class="card logs"><div class="progressline"><h2>Activity</h2><button id="clearLogs" class="small">Clear log</button></div><ol id="logs"></ol></section>
-<footer>Dry run is on by default. Live actions are sequential and use visible X controls. If X shows a limit or security challenge, processing stops.</footer></main><script src="popup.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>X Archive Cleaner</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<main>
+  <header><div><h1>X Archive Cleaner</h1><p>Clean with X’s visible page controls.</p></div><span id="status" class="badge">Idle</span></header>
+  <section class="card common">
+    <label>Account username<input id="username" autocomplete="off" placeholder="Enter your X username"></label>
+    <label class="dry"><input id="dryRun" type="checkbox" checked> Dry run (recommended first; no changes)</label>
+  </section>
+  <nav class="tabbar" role="tablist" aria-label="Cleanup mode">
+    <button type="button" class="tab active" id="archiveTab" role="tab" aria-selected="true">Archive cleanup</button>
+    <button type="button" class="tab" id="timelineTab" role="tab" aria-selected="false">Timeline bulk delete</button>
+  </nav>
+  <section class="card panel" id="archivePanel" role="tabpanel" aria-labelledby="archiveTab">
+    <h2>Import archive</h2>
+    <div class="row"><label class="file">Choose tweets.js<input id="tweetsFile" type="file" accept=".js,.json,text/plain,application/json"></label><label class="file secondary">Choose like.js<input id="likesFile" type="file" accept=".js,.json,text/plain,application/json"></label></div>
+    <p class="hint" id="importInfo">Import either or both files. IDs are deduplicated.</p>
+    <h2 class="sectionTitle">Actions</h2>
+    <div class="checks">
+      <label><input id="archiveUnlike" type="checkbox" checked> Unlike posts currently liked</label>
+      <label><input id="archiveUndo" type="checkbox" checked> Undo reposts currently active</label>
+      <label><input id="archiveDelete" type="checkbox" checked> Delete only posts owned by this account</label>
+    </div>
+    <div class="tabmode"><strong>Archive navigation</strong><label><input type="radio" name="tabMode" id="reuseTab" checked> Reuse the current X tab</label><label><input type="radio" name="tabMode" id="newTab"> Use a dedicated X tab</label></div>
+    <div class="row delay"><label>Minimum wait (seconds)<input id="archiveMin" type="number" min="1" max="7200" value="30"></label><label>Maximum wait (seconds)<input id="archiveMax" type="number" min="1" max="7200" value="90"></label></div>
+    <p class="hint">A random wait in this range is used between archive posts.</p>
+    <button id="startArchive" class="primary full">Start archive cleanup</button>
+  </section>
+  <section class="card panel hidden" id="timelinePanel" role="tabpanel" aria-labelledby="timelineTab">
+    <h2>Timeline actions</h2>
+    <div class="checks">
+      <label><input id="deleteTweets" type="checkbox" checked> Delete my posts</label>
+      <label><input id="deleteReposts" type="checkbox" checked> Undo my reposts</label>
+      <label><input id="protectReposts" type="checkbox"> Apply keyword protection to reposts</label>
+    </div>
+    <h2 class="sectionTitle">Date range</h2>
+    <div class="row delay"><label>Delete posts before<input id="deleteBefore" type="date"></label><label>Delete posts after<input id="deleteAfter" type="date"></label></div>
+    <p class="hint">With both dates set, “after” must be earlier than “before”; posts inside that range are selected, matching the supplied script.</p>
+    <label class="field">Keywords to keep<textarea id="protectedKeywords" rows="3" placeholder="One per line or comma-separated"></textarea></label>
+    <div class="row delay"><label>Keyword matching<select id="keywordMatchType"><option value="partial">Partial phrase</option><option value="full">Whole word</option></select></label><label>Reply selection<select id="replyMode"><option value="all">All posts</option><option value="replies">Replies only</option><option value="nonReplies">Non-replies only</option><option value="others">Replies to others</option><option value="self">Replies to myself</option></select></label></div>
+    <div class="row delay"><label>Minimum wait (seconds)<input id="timelineMin" type="number" min="1" max="7200" value="30"></label><label>Maximum wait (seconds)<input id="timelineMax" type="number" min="1" max="7200" value="90"></label></div>
+    <p class="hint">A random wait in this range is used after each eligible post. The scan scrolls as X loads more timeline cards.</p>
+    <p class="hint">To switch modes mid-run, pause the archive job first. If the archive uses a dedicated X tab, the timeline tab can work on another X tab; resume archive cleanup when the timeline run finishes.</p><button id="startTimeline" class="primary full">Start timeline cleanup</button>
+  </section>
+  <section class="card">
+    <div class="progressline"><h2>Progress</h2><span id="counter">0 / 0</span></div>
+    <progress id="progress" value="0" max="1"></progress><p id="counts" class="hint">No items processed</p>
+    <div class="buttons"><button id="pause">Pause</button><button id="resume">Resume</button><button id="stop" class="danger">Stop</button></div>
+    <p id="notice" class="notice" role="status"></p>
+  </section>
+  <section class="card logs"><div class="progressline"><h2>Activity</h2><button id="clearLogs" class="small">Clear log</button></div><ol id="logs"></ol></section>
+  <footer>Live actions run sequentially. Processing stops if X shows a rate limit or security challenge.</footer>
+</main>
+<script src="popup.js"></script>
+</body>
+</html>

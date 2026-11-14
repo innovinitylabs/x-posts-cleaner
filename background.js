@@ -1,14 +1,37 @@
 importScripts("parser.js");
 const KEY = "cleanerState";
-const DEFAULTS = { status: "idle", queue: [], index: 0, logs: [], counts: { done: 0, unliked: 0, repostsUndone: 0, deleted: 0, skipped: 0, errors: 0 }, dryRun: true, actions: { unlike: true, undoRepost: true, deleteOwn: true }, username: "", configVersion: 2, minDelay: 30, maxDelay: 90, tabId: null, runToken: 0, processing: false, mode: "archive", reuseSameTab: true, loadedSeen: [], loadedDiscovered: [], loadedStats: { processed: 0, total: 0, deleted: 0, unliked: 0, repostsUndone: 0, skipped: 0, errors: 0 } };
-async function getState() { const x = await chrome.storage.local.get(KEY); const stored = x[KEY] || {}; const state = { ...DEFAULTS, ...stored }; if (!stored.configVersion) { state.username = ""; state.configVersion = 2; await chrome.storage.local.set({ [KEY]: state }); } return state; }
+const DEFAULTS = { status: "idle", queue: [], index: 0, logs: [], counts: { done: 0, unliked: 0, repostsUndone: 0, deleted: 0, skipped: 0, errors: 0 }, dryRun: true, actions: { unlike: true, undoRepost: true, deleteOwn: true }, username: "", configVersion: 3, minDelay: 30, maxDelay: 90, archivePrefs: { unlike: true, undoRepost: true, deleteOwn: true, reuseSameTab: true, minDelay: 30, maxDelay: 90 }, timelinePrefs: { deleteTweets: true, deleteReposts: true, deleteBefore: "", deleteAfter: "", protectedKeywords: "", keywordMatchType: "partial", replyMode: "all", protectReposts: false, minDelay: 30, maxDelay: 90 }, tabId: null, runToken: 0, processing: false, mode: "archive", reuseSameTab: true, pausedArchive: null, loadedSeen: [], loadedDiscovered: [], loadedStats: { processed: 0, total: 0, deleted: 0, unliked: 0, repostsUndone: 0, skipped: 0, errors: 0 } };
+async function getState() {
+  const x = await chrome.storage.local.get(KEY); const stored = x[KEY] || {}; const state = { ...DEFAULTS, ...stored };
+  const version = Number(stored.configVersion || 0);
+  if (version < 2) state.username = "";
+  state.archivePrefs = { ...DEFAULTS.archivePrefs, ...(stored.archivePrefs || {}) };
+  state.timelinePrefs = { ...DEFAULTS.timelinePrefs, ...(stored.timelinePrefs || {}) };
+  if (version < 3) {
+    const minDelay = Math.max(30, Number(stored.minDelay) || 30), maxDelay = Math.max(minDelay, Number(stored.maxDelay) || 90);
+    state.archivePrefs.minDelay = minDelay; state.archivePrefs.maxDelay = maxDelay;
+    state.timelinePrefs.minDelay = minDelay; state.timelinePrefs.maxDelay = maxDelay;
+    state.configVersion = 3; await chrome.storage.local.set({ [KEY]: state });
+  }
+  return state;
+}
 async function save(s) { await chrome.storage.local.set({ [KEY]: s }); }
 function addLog(s, msg) { s.logs = [...(s.logs || []), { at: new Date().toLocaleString(), message: msg }].slice(-400); }
 async function broadcast() { const s = await getState(); chrome.runtime.sendMessage({ type: "STATE", state: s }).catch(() => {}); }
 function delaySeconds(s) { return Math.floor(Number(s.minDelay || 30) + Math.random() * (Number(s.maxDelay || 90) - Number(s.minDelay || 30) + 1)); }
+async function scheduleArchiveWait(s, delayMs) {
+  await chrome.alarms.clear("nextItem");
+  if (delayMs >= 30000) {
+    await chrome.alarms.create("nextItem", { when: s.waitingUntil });
+  } else {
+    try { await chrome.tabs.sendMessage(s.tabId, { type: "WAIT_NEXT", delayMs, runToken: s.runToken }); }
+    catch { s.status = "halted"; addLog(s, "Could not schedule the selected short wait in the X tab. Reload the page, then resume."); await save(s); }
+  }
+  await broadcast();
+}
 async function openCurrent(s) {
   if (s.status !== "running") return;
-  if (s.index >= s.queue.length) { s.status = "complete"; addLog(s, "Queue complete."); await save(s); await broadcast(); return; }
+  if (s.index >= s.queue.length) { s.status = "complete"; addLog(s, "Queue complete."); await save(s); await broadcast(); reply({ ok: true }); return; }
   const item = s.queue[s.index]; s.processing = false;
   const url = `https://x.com/${encodeURIComponent(s.username)}/status/${item.id}`;
   try {
@@ -19,81 +42,92 @@ async function openCurrent(s) {
   } catch (e) { s.status = "error"; addLog(s, `Could not open post: ${e.message}`); await save(s); await broadcast(); }
 }
 chrome.runtime.onMessage.addListener((m, sender, respond) => {
+  let replied = false;
+  const reply = value => { if (!replied) { replied = true; respond(value); } };
   (async () => {
     let s = await getState();
-    if (m.type === "GET_STATE") { respond(s); return; }
-    if (m.type === "CLEAR_LOGS") { s.logs = []; await save(s); respond({ ok: true }); await broadcast(); return; }
+    if (m.type === "GET_STATE") { reply(s); return; }
+    if (m.type === "SAVE_PREFS") { s.archivePrefs = { ...s.archivePrefs, ...(m.archivePrefs || {}) }; s.timelinePrefs = { ...s.timelinePrefs, ...(m.timelinePrefs || {}) }; await save(s); reply({ ok: true }); return; }
+    if (m.type === "CLEAR_LOGS") { s.logs = []; await save(s); reply({ ok: true }); await broadcast(); return; }
     if (m.type === "IMPORT") {
       try {
         const rows = ArchiveParser.parseArchiveText(m.text, m.kind);
         const merged = new Map((s.queue || []).map(x => [x.id, x])); rows.forEach(x => merged.set(x.id, x));
-        s.queue = [...merged.values()]; s.index = 0; s.status = "idle"; s.counts = { ...DEFAULTS.counts }; addLog(s, `Imported ${rows.length.toLocaleString()} unique ${m.kind === "like" ? "likes" : "tweets"}; queue has ${s.queue.length.toLocaleString()} items.`); await save(s); respond({ ok: true, count: rows.length, total: s.queue.length }); await broadcast();
-      } catch (e) { respond({ ok: false, error: e.message }); } return;
+        s.queue = [...merged.values()]; s.index = 0; s.status = "idle"; s.mode = "archive"; s.pausedArchive = null; s.counts = { ...DEFAULTS.counts }; addLog(s, `Imported ${rows.length.toLocaleString()} unique ${m.kind === "like" ? "likes" : "tweets"}; queue has ${s.queue.length.toLocaleString()} items.`); await save(s); reply({ ok: true, count: rows.length, total: s.queue.length }); await broadcast();
+      } catch (e) { reply({ ok: false, error: e.message }); } return;
     }
     if (m.type === "START") {
-      if (s.status === "running") { respond({ ok: false, error: "Pause or stop the current run first." }); return; }
-      if (!s.queue.length) { respond({ ok: false, error: "Import tweets.js or like.js first." }); return; }
-      if (!/^\w{1,15}$/.test(m.username || "")) { respond({ ok: false, error: "Enter your X username without @." }); return; }
-      s.username = m.username; s.dryRun = m.dryRun !== false; s.actions = m.actions || DEFAULTS.actions; s.mode = "archive"; s.reuseSameTab = m.reuseSameTab !== false;
-      if (s.reuseSameTab) { const target = await chrome.tabs.get(m.reuseTabId).catch(() => null); if (!target || !/^https:\/\/(www\.)?(x|twitter)\.com\//i.test(target.url || "")) { respond({ ok: false, error: "For same-tab mode, open X in the tab you want to use, then start again. Choose new-tab mode otherwise." }); return; } s.tabId = target.id; } else { s.tabId = null; }
-      s.minDelay = Math.max(30, Number(m.minDelay) || 30); s.maxDelay = Math.max(s.minDelay, Number(m.maxDelay) || s.minDelay);
+      if (s.mode === "loaded" && s.pausedArchive) { const p = s.pausedArchive; s.mode = "archive"; s.tabId = p.tabId; s.username = p.username; s.dryRun = p.dryRun; s.minDelay = p.minDelay; s.maxDelay = p.maxDelay; s.actions = p.actions; s.reuseSameTab = p.reuseSameTab; s.waitingUntil = null; s.pageReady = false; s.processing = false; s.pausedArchive = null; s.status = "paused"; }
+      if (s.status === "running") { reply({ ok: false, error: "Pause or stop the current run first." }); return; }
+      if (!s.queue.length) { reply({ ok: false, error: "Import tweets.js or like.js first." }); return; }
+      if (!/^\w{1,15}$/.test(m.username || "")) { reply({ ok: false, error: "Enter your X username without @." }); return; }
+      s.username = m.username; s.dryRun = m.dryRun !== false; s.archivePrefs = { ...s.archivePrefs, ...(m.archivePrefs || {}) }; s.actions = { unlike: s.archivePrefs.unlike, undoRepost: s.archivePrefs.undoRepost, deleteOwn: s.archivePrefs.deleteOwn }; s.mode = "archive"; s.pausedArchive = null; s.reuseSameTab = s.archivePrefs.reuseSameTab !== false;
+      if (s.reuseSameTab) { const target = await chrome.tabs.get(m.reuseTabId).catch(() => null); if (!target || !/^https:\/\/(www\.)?(x|twitter)\.com\//i.test(target.url || "")) { reply({ ok: false, error: "For same-tab mode, open X in the tab you want to use, then start again. Choose new-tab mode otherwise." }); return; } s.tabId = target.id; } else { s.tabId = null; }
+      s.minDelay = Math.max(1, Number(s.archivePrefs.minDelay) || 30); s.maxDelay = Math.max(s.minDelay, Number(s.archivePrefs.maxDelay) || 90);
       if (s.status === "complete" || s.status === "idle" || s.status === "stopped" || s.status === "error") { s.index = 0; s.counts = { ...DEFAULTS.counts }; }
-      s.status = "running"; s.runToken++; addLog(s, s.dryRun ? "Started in dry-run mode. No changes will be made." : "Live mode started. Actions use X's visible controls."); await save(s); respond({ ok: true }); await openCurrent(s); return;
+      s.status = "running"; s.runToken++; addLog(s, s.dryRun ? "Started in dry-run mode. No changes will be made." : "Live mode started. Actions use X's visible controls."); await save(s); reply({ ok: true }); await openCurrent(s); return;
     }
     if (m.type === "START_LOADED") {
-      if (!/^\w{1,15}$/.test(m.username || "")) { respond({ ok: false, error: "Enter your X username without @." }); return; }
-      if (s.status === "running") { respond({ ok: false, error: "Pause or stop the current run first." }); return; }
+      if (!/^\w{1,15}$/.test(m.username || "")) { reply({ ok: false, error: "Enter your X username without @." }); return; }
+      if (s.status === "running") { reply({ ok: false, error: "Pause or stop the current run first." }); return; }
       const tab = await chrome.tabs.get(m.tabId).catch(() => null);
-      if (!tab || !/^https:\/\/(www\.)?(x|twitter)\.com\//i.test(tab.url || "")) { respond({ ok: false, error: "Open X on the page whose loaded posts you want to clean." }); return; }
-      s.mode = "loaded"; s.username = m.username; s.tabId = tab.id; s.dryRun = m.dryRun !== false; s.actions = m.actions || DEFAULTS.actions;
-      s.minDelay = Math.max(30, Number(m.minDelay) || 30); s.maxDelay = Math.max(s.minDelay, Number(m.maxDelay) || s.minDelay);
+      if (!tab || !/^https:\/\/(www\.)?(x|twitter)\.com\//i.test(tab.url || "")) { reply({ ok: false, error: "Open X on the page whose loaded posts you want to clean." }); return; }
+      s.mode = "loaded"; s.username = m.username; s.tabId = tab.id; s.dryRun = m.dryRun !== false; s.timelinePrefs = { ...s.timelinePrefs, ...(m.timelinePrefs || {}) }; s.actions = { unlike: false, undoRepost: !!s.timelinePrefs.deleteReposts, deleteOwn: !!s.timelinePrefs.deleteTweets };
+      s.minDelay = Math.max(1, Number(s.timelinePrefs.minDelay) || 30); s.maxDelay = Math.max(s.minDelay, Number(s.timelinePrefs.maxDelay) || 90);
       s.loadedSeen = []; s.loadedDiscovered = []; s.loadedStats = { ...DEFAULTS.loadedStats }; s.status = "running"; s.runToken++;
-      addLog(s, s.dryRun ? "Started dry-run scan of posts currently loaded on this X page." : "Started live cleanup of posts currently loaded on this X page."); await save(s); respond({ ok: true });
-      await chrome.tabs.sendMessage(tab.id, { type: "CLEAN_LOADED", username: s.username, dryRun: s.dryRun, actions: s.actions, minDelay: s.minDelay, maxDelay: s.maxDelay, seen: s.loadedSeen, discovered: s.loadedDiscovered, runToken: s.runToken }).catch(async () => { s.status = "halted"; addLog(s, "Could not reach the X page. Reload the extension or page, then resume."); await save(s); await broadcast(); });
+      addLog(s, s.dryRun ? "Started dry-run scan of posts currently loaded on this X page." : "Started live cleanup of posts currently loaded on this X page."); await save(s); reply({ ok: true });
+      await chrome.tabs.sendMessage(tab.id, { type: "CLEAN_LOADED", username: s.username, dryRun: s.dryRun, actions: s.actions, minDelay: s.minDelay, maxDelay: s.maxDelay, seen: s.loadedSeen, discovered: s.loadedDiscovered, timelinePrefs: s.timelinePrefs, runToken: s.runToken }).catch(async () => { s.status = "halted"; addLog(s, "Could not reach the X page. Reload the extension or page, then resume."); await save(s); await broadcast(); });
       await broadcast(); return;
     }
-    if (m.type === "LOADED_TOTAL") { if (s.mode === "loaded" && m.runToken === s.runToken) { s.loadedStats.total = Math.max(s.loadedStats.total || 0, m.total || 0); await save(s); await broadcast(); } return; }
+    if (m.type === "LOADED_TOTAL") { if (s.mode === "loaded" && m.runToken === s.runToken) { s.loadedStats.total = Math.max(s.loadedStats.total || 0, m.total || 0); await save(s); await broadcast(); } reply({ ok: true }); return; }
     if (m.type === "LOADED_ITEM") {
-      if (s.mode !== "loaded" || !sender.tab || sender.tab.id !== s.tabId || m.runToken !== s.runToken || ["stopped", "complete"].includes(s.status)) return;
+      if (s.mode !== "loaded" || !sender.tab || sender.tab.id !== s.tabId || m.runToken !== s.runToken || ["stopped", "complete"].includes(s.status)) { reply({ ok: false }); return; }
       const result = m.result || {};
       addLog(s, result.message || `Processed loaded post ${m.itemId}.`);
       for (const k of ["deleted", "unliked", "repostUndone", "skipped", "errors"]) if (result[k]) s.loadedStats[k === "repostUndone" ? "repostsUndone" : k] += result[k];
-      if (result.challenge || result.rateLimited || result.errors) { if (s.status === "running") s.status = "halted"; await save(s); await broadcast(); return; }
+      if (result.challenge || result.rateLimited || result.errors) { if (s.status === "running") s.status = "halted"; await save(s); await broadcast(); reply({ ok: true }); return; }
       if (!result.cancelled && m.itemId && !s.loadedSeen.includes(m.itemId)) s.loadedSeen.push(m.itemId);
       if (m.itemId && !s.loadedDiscovered.includes(m.itemId)) s.loadedDiscovered.push(m.itemId);
       s.loadedStats.total = Math.max(s.loadedStats.total || 0, s.loadedDiscovered.length);
       s.loadedStats.processed = s.loadedSeen.length;
-      await save(s); await broadcast(); return;
+      await save(s); await broadcast(); reply({ ok: true }); return;
     }
-    if (m.type === "LOADED_DONE") { if (s.mode === "loaded" && m.runToken === s.runToken && s.status === "running") { s.status = "complete"; addLog(s, `Loaded-page scan finished: ${s.loadedStats.processed} of ${s.loadedStats.total} items reviewed.`); await save(s); await broadcast(); } return; }
-    if (m.type === "PAUSE") { if (s.status === "running") { if (s.tabId) chrome.tabs.sendMessage(s.tabId, { type: "CANCEL" }).catch(() => {}); if (s.mode !== "loaded") s.runToken++; s.processing = false; s.status = "paused"; await chrome.alarms.clear("nextItem"); addLog(s, "Paused."); await save(s); } respond({ ok: true }); await broadcast(); return; }
+    if (m.type === "LOADED_DONE") { if (s.mode === "loaded" && m.runToken === s.runToken && s.status === "running") { s.status = "complete"; addLog(s, `Loaded-page scan finished: ${s.loadedStats.processed} of ${s.loadedStats.total} items reviewed.`); await save(s); await broadcast(); } reply({ ok: true }); return; }
+    if (m.type === "PAUSE") { if (s.status === "running") { if (s.mode === "archive") s.pausedArchive = { tabId: s.tabId, username: s.username, dryRun: s.dryRun, minDelay: s.minDelay, maxDelay: s.maxDelay, actions: s.actions, reuseSameTab: s.reuseSameTab }; if (s.tabId) chrome.tabs.sendMessage(s.tabId, { type: "CANCEL" }).catch(() => {}); if (s.mode !== "loaded") s.runToken++; s.processing = false; s.status = "paused"; await chrome.alarms.clear("nextItem"); addLog(s, "Paused."); await save(s); } reply({ ok: true }); await broadcast(); return; }
     if (m.type === "RESUME") {
+      if (s.mode === "loaded" && s.pausedArchive && ["complete", "stopped"].includes(s.status)) { const p = s.pausedArchive; s.mode = "archive"; s.tabId = p.tabId; s.username = p.username; s.dryRun = p.dryRun; s.minDelay = p.minDelay; s.maxDelay = p.maxDelay; s.actions = p.actions; s.reuseSameTab = p.reuseSameTab; s.waitingUntil = null; s.pageReady = false; s.processing = false; s.pausedArchive = null; s.status = "paused"; s.runToken++; await save(s); }
       if (s.status === "paused" || s.status === "halted") {
+        if (s.mode === "archive") s.pausedArchive = null;
         const wasHalted = s.status === "halted"; s.status = "running"; addLog(s, "Resumed.");
         if (wasHalted) { s.pageReady = false; s.processing = false; }
         if (s.mode === "loaded") s.runToken++;
         await save(s);
-        if (s.mode === "loaded") { const tab = await chrome.tabs.get(s.tabId).catch(() => null); if (!tab) { s.status = "halted"; addLog(s, "The X tab is no longer available."); await save(s); } else await chrome.tabs.sendMessage(tab.id, { type: "CLEAN_LOADED", username: s.username, dryRun: s.dryRun, actions: s.actions, minDelay: s.minDelay, maxDelay: s.maxDelay, seen: s.loadedSeen, discovered: s.loadedDiscovered, runToken: s.runToken }).catch(() => {}); }
+        if (s.mode === "loaded") { const tab = await chrome.tabs.get(s.tabId).catch(() => null); if (!tab) { s.status = "halted"; addLog(s, "The X tab is no longer available."); await save(s); } else await chrome.tabs.sendMessage(tab.id, { type: "CLEAN_LOADED", username: s.username, dryRun: s.dryRun, actions: s.actions, minDelay: s.minDelay, maxDelay: s.maxDelay, seen: s.loadedSeen, discovered: s.loadedDiscovered, timelinePrefs: s.timelinePrefs, runToken: s.runToken }).catch(() => {}); }
         else if (wasHalted) await openCurrent(s);
-        else if (s.waitingUntil && s.waitingUntil > Date.now()) chrome.alarms.create("nextItem", { when: s.waitingUntil });
+        else if (s.waitingUntil && s.waitingUntil > Date.now()) await scheduleArchiveWait(s, s.waitingUntil - Date.now());
         else if (s.pageReady) await processPage(s); else await openCurrent(s);
       }
-      respond({ ok: true }); await broadcast(); return;
+      reply({ ok: true }); await broadcast(); return;
     }
-    if (m.type === "STOP") { if (s.tabId) chrome.tabs.sendMessage(s.tabId, { type: "CANCEL" }).catch(() => {}); if (s.mode !== "loaded") s.runToken++; s.processing = false; s.status = "stopped"; s.waitingUntil = null; s.pageReady = false; await chrome.alarms.clear("nextItem"); addLog(s, "Stopped by user; queue position saved."); await save(s); respond({ ok: true }); await broadcast(); return; }
-    if (m.type === "PAGE_READY") { if (s.status !== "running" || !sender.tab || sender.tab.id !== s.tabId) return; await processPage(s); return; }
+    if (m.type === "STOP") { if (s.tabId) chrome.tabs.sendMessage(s.tabId, { type: "CANCEL" }).catch(() => {}); if (s.mode !== "loaded") s.runToken++; s.processing = false; s.status = "stopped"; if (s.mode === "archive") s.pausedArchive = null; s.waitingUntil = null; s.pageReady = false; await chrome.alarms.clear("nextItem"); addLog(s, "Stopped by user; queue position saved."); await save(s); reply({ ok: true }); await broadcast(); return; }
+    if (m.type === "NEXT_ITEM_READY") {
+      if (s.mode !== "archive" || s.status !== "running" || !sender.tab || sender.tab.id !== s.tabId || m.runToken !== s.runToken || !s.waitingUntil) { reply({ ok: false }); return; }
+      s.waitingUntil = null; s.pageReady = false; await chrome.alarms.clear("nextItem"); await save(s); await openCurrent(s); reply({ ok: true }); return;
+    }
+    if (m.type === "PAGE_READY") { if (s.status !== "running" || !sender.tab || sender.tab.id !== s.tabId) { reply({ ok: false }); return; } await processPage(s); reply({ ok: true }); return; }
     if (m.type === "ITEM_RESULT") {
-      if (s.status !== "running" || !sender.tab || sender.tab.id !== s.tabId || m.itemId !== s.queue[s.index]?.id || m.runToken !== s.runToken) return;
+      if (s.status !== "running" || !sender.tab || sender.tab.id !== s.tabId || m.itemId !== s.queue[s.index]?.id || m.runToken !== s.runToken) { reply({ ok: false }); return; }
       s.processing = false;
       const result = m.result || {}; addLog(s, result.message || "Item processed.");
-      if (result.errors) { s.counts.errors += result.errors; s.status = "halted"; addLog(s, "Stopped for review because the page action could not be verified safely. The current queue position is retained."); await save(s); await broadcast(); return; }
-      if (result.challenge || result.rateLimited) { s.status = "halted"; addLog(s, "Stopped because X displayed a rate limit or security challenge. Resolve it manually in X, then review and resume."); await save(s); await broadcast(); return; }
+      if (result.errors) { s.counts.errors += result.errors; s.status = "halted"; addLog(s, "Stopped for review because the page action could not be verified safely. The current queue position is retained."); await save(s); await broadcast(); reply({ ok: true }); return; }
+      if (result.challenge || result.rateLimited) { s.status = "halted"; addLog(s, "Stopped because X displayed a rate limit or security challenge. Resolve it manually in X, then review and resume."); await save(s); await broadcast(); reply({ ok: true }); return; }
       for (const k of ["unliked", "repostUndone", "deleted", "skipped", "errors"]) if (result[k]) s.counts[k === "repostUndone" ? "repostsUndone" : k] += result[k];
       s.counts.done++; s.index++; s.pageReady = false;
-      if (s.index >= s.queue.length) { s.status = "complete"; addLog(s, "Queue complete."); await save(s); await broadcast(); return; }
-      let wait = delaySeconds(s); if (s.counts.done % 50 === 0) { const breakSeconds = 300 + Math.floor(Math.random() * 601); wait += breakSeconds; addLog(s, `Scheduled a longer break of about ${Math.ceil(breakSeconds / 60)} minutes after 50 completed posts.`); } s.waitingUntil = Date.now() + wait * 1000; addLog(s, `Waiting about ${Math.ceil((s.waitingUntil - Date.now()) / 1000)} seconds before the next post.`); await save(s); chrome.alarms.create("nextItem", { when: s.waitingUntil }); await broadcast();
+      if (s.index >= s.queue.length) { s.status = "complete"; addLog(s, "Queue complete."); await save(s); await broadcast(); reply({ ok: true }); return; }
+      let wait = delaySeconds(s); if (s.counts.done % 50 === 0) { const breakSeconds = 300 + Math.floor(Math.random() * 601); wait += breakSeconds; addLog(s, `Scheduled a longer break of about ${Math.ceil(breakSeconds / 60)} minutes after 50 completed posts.`); } s.waitingUntil = Date.now() + wait * 1000; addLog(s, `Waiting about ${wait} seconds before the next post.`); await save(s); await scheduleArchiveWait(s, wait * 1000); reply({ ok: true });
     }
-  })().catch(e => { getState().then(async s => { s.status = "error"; addLog(s, `Extension error: ${e.message}`); await save(s); await broadcast(); }); });
+    if (!replied) reply({ ok: false, error: "Unknown message." });
+  })().catch(e => { reply({ ok: false, error: e.message }); getState().then(async s => { s.status = "error"; addLog(s, `Extension error: ${e.message}`); await save(s); await broadcast(); }); });
   return true;
 });
 async function processPage(s) {
@@ -103,6 +137,6 @@ async function processPage(s) {
   catch { s.processing = false; s.status = "halted"; addLog(s, "Could not read the X page. Reload the page and resume, or stop the run."); await save(s); await broadcast(); }
 }
 chrome.tabs.onUpdated.addListener(async (id, info, tab) => { if (info.status !== "complete") return; const s = await getState(); if (s.status === "running" && id === s.tabId && /\/(status|i\/web\/status)\//.test(tab.url || "")) { s.pageReady = true; await save(s); await chrome.tabs.sendMessage(id, { type: "CHECK_PAGE" }).catch(() => {}); } });
-chrome.alarms.onAlarm.addListener(async a => { if (a.name !== "nextItem") return; const s = await getState(); if (s.status === "running") { s.waitingUntil = null; s.pageReady = false; await save(s); await openCurrent(s); } });
+chrome.alarms.onAlarm.addListener(async a => { if (a.name !== "nextItem") return; const s = await getState(); if (s.status === "running" && s.mode === "archive" && s.waitingUntil) { s.waitingUntil = null; s.pageReady = false; await save(s); await openCurrent(s); } });
 
 chrome.runtime.onStartup.addListener(() => { getState().then(async s => { if (s.status === "running") { s.status = "paused"; s.processing = false; addLog(s, "Browser restarted. Queue was saved and is paused; review the X tab, then resume."); await save(s); await broadcast(); } }); });
