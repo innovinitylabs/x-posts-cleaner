@@ -5,7 +5,8 @@ This extension processes archive IDs one at a time in the open X website. It int
 ## What it does
 
 - Imports Twitter archive `tweets.js` and `like.js` JavaScript assignment files and deduplicates IDs.
-- Opens each post at `x.com/i/web/status/{id}`. A like archive entry may refer to someone else’s post; that never makes the post eligible for deletion.
+- Opens each post at `x.com/{account-username}/status/{id}`. By default it reuses the active X tab; choose a dedicated X tab if you prefer. A like archive entry may refer to someone else’s post; that never makes the post eligible for deletion.
+- Includes a separate **Clean loaded posts on this page** action for posts in the active X timeline/profile page. It reuses the original script’s rendered-article, screen-position, and scrolling approach to continue through items X loads; it does not navigate archive links. It uses the same live-state checks, dry-run default, delays, pause/resume/stop, and ownership-only deletion rule.
 - Checks live like and repost controls before acting. In live mode it unlikes active likes, undoes active reposts, then deletes only when the visible author link matches the account username.
 - Verifies each action in the page before moving forward. Missing or ambiguous controls are skipped or stop the run safely.
 - Stores the queue, current position, counts, and recent activity in Chrome local extension storage.
@@ -25,10 +26,12 @@ X can change its page controls at any time. If controls are missing or action ve
 ## Use
 
 1. Open the extension popup and choose `tweets.js`; optionally also choose `like.js`.
-2. Enter the account username without `@`. The archive is parsed locally in the popup; its contents are saved only in this browser's extension storage.
-3. Keep **Dry run** on and choose **Start**. Inspect the Activity log and the X tab to confirm the account, IDs, and detected states look right.
-4. For changes, stop the dry run, uncheck **Dry run**, and start again. Select the actions you want and leave the conservative randomized delays in place.
-5. Use Pause, Resume, or Stop from the popup. The current queue position is saved. If processing halts on a challenge or rate limit, review the X page manually before resuming.
+2. Enter the account username without `@` (pre-filled as `KALABHAIRAW`). The archive is parsed locally in the popup; its contents are saved only in this browser's extension storage.
+3. Choose whether to reuse the current X tab or use a dedicated X tab. Same-tab mode requires X to be open in the selected tab.
+4. Keep **Dry run** on and choose **Start**. Inspect the Activity log and the X tab to confirm the account, IDs, and detected states look right.
+5. For changes, stop the dry run, uncheck **Dry run**, and start again. Select the actions you want and leave the conservative randomized delays in place.
+6. To clean posts already visible in a timeline/profile, open that X page and choose **Clean loaded posts on this page**. It scrolls through the timeline as X loads posts, stopping after 30 consecutive scroll checks with no new eligible cards.
+7. Use Pause, Resume, or Stop from the popup. The current queue position is saved. If processing halts on a challenge or rate limit, review the X page manually before resuming.
 
 The latest imported archive and processing state remain in local Chrome extension storage until cleared by removing the extension or clearing its storage in Chrome. The extension does not upload archive contents.
 
