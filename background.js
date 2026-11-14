@@ -1,7 +1,7 @@
 importScripts("parser.js");
 const KEY = "cleanerState";
-const DEFAULTS = { status: "idle", queue: [], index: 0, logs: [], counts: { done: 0, unliked: 0, repostsUndone: 0, deleted: 0, skipped: 0, errors: 0 }, dryRun: true, actions: { unlike: true, undoRepost: true, deleteOwn: true }, username: "KALABHAIRAW", minDelay: 30, maxDelay: 90, tabId: null, runToken: 0, processing: false, mode: "archive", reuseSameTab: true, loadedSeen: [], loadedDiscovered: [], loadedStats: { processed: 0, total: 0, deleted: 0, unliked: 0, repostsUndone: 0, skipped: 0, errors: 0 } };
-async function getState() { const x = await chrome.storage.local.get(KEY); return { ...DEFAULTS, ...(x[KEY] || {}) }; }
+const DEFAULTS = { status: "idle", queue: [], index: 0, logs: [], counts: { done: 0, unliked: 0, repostsUndone: 0, deleted: 0, skipped: 0, errors: 0 }, dryRun: true, actions: { unlike: true, undoRepost: true, deleteOwn: true }, username: "", configVersion: 2, minDelay: 30, maxDelay: 90, tabId: null, runToken: 0, processing: false, mode: "archive", reuseSameTab: true, loadedSeen: [], loadedDiscovered: [], loadedStats: { processed: 0, total: 0, deleted: 0, unliked: 0, repostsUndone: 0, skipped: 0, errors: 0 } };
+async function getState() { const x = await chrome.storage.local.get(KEY); const stored = x[KEY] || {}; const state = { ...DEFAULTS, ...stored }; if (!stored.configVersion) { state.username = ""; state.configVersion = 2; await chrome.storage.local.set({ [KEY]: state }); } return state; }
 async function save(s) { await chrome.storage.local.set({ [KEY]: s }); }
 function addLog(s, msg) { s.logs = [...(s.logs || []), { at: new Date().toLocaleString(), message: msg }].slice(-400); }
 async function broadcast() { const s = await getState(); chrome.runtime.sendMessage({ type: "STATE", state: s }).catch(() => {}); }

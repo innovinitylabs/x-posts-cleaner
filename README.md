@@ -26,7 +26,7 @@ X can change its page controls at any time. If controls are missing or action ve
 ## Use
 
 1. Open the extension popup and choose `tweets.js`; optionally also choose `like.js`.
-2. Enter the account username without `@` (pre-filled as `KALABHAIRAW`). The archive is parsed locally in the popup; its contents are saved only in this browser's extension storage.
+2. Enter the account username without `@`. The archive is parsed locally in the popup; its contents are saved only in this browser's extension storage.
 3. Choose whether to reuse the current X tab or use a dedicated X tab. Same-tab mode requires X to be open in the selected tab.
 4. Keep **Dry run** on and choose **Start**. Inspect the Activity log and the X tab to confirm the account, IDs, and detected states look right.
 5. For changes, stop the dry run, uncheck **Dry run**, and start again. Select the actions you want and leave the conservative randomized delays in place.
