@@ -4,10 +4,12 @@ This extension processes archive IDs one at a time in the open X website. It int
 
 ## What it does
 
-The popup has separate **Archive cleanup** and **Timeline bulk delete** tabs. Settings for each mode are saved independently, including delay ranges. The timeline tab carries over the supplied script’s date bounds, protected keywords, partial/full matching, reply modes, and the `protectReposts` behavior.
+The popup has separate **Archive cleanup** and **Timeline bulk delete** tabs. Settings for each mode are saved independently, including delay ranges. The timeline tab carries over the supplied script’s date bounds, protected keywords, partial/full matching, reply modes, and the `protectReposts` behavior, and can unlike posts where X currently exposes the active `unlike` control.
 
 - Imports Twitter archive `tweets.js` and `like.js` JavaScript assignment files and deduplicates IDs.
+- Lets you exclude archive repost entries (`RT @…`) before importing `tweets.js`, so you can first process only the account's original posts and replies. Re-importing `tweets.js` replaces its earlier queue entries with the selected filter.
 - Opens each post at `x.com/{account-username}/status/{id}`. By default it reuses the active X tab; choose a dedicated X tab if you prefer. A like archive entry may refer to someone else’s post; that never makes the post eligible for deletion.
+- Treats a `tweets.js` entry beginning `RT @` as an archive repost candidate. It only undoes it when the live page shows and verifies X's active **Undo repost** control. If that control is absent, the item is skipped rather than deleted.
 - The **Timeline bulk delete** tab scans posts in the active X timeline/profile. It reuses the supplied script’s rendered-article, screen-position, and scrolling approach to continue through items X loads; it does not navigate archive links. It uses the live-state checks, dry-run default, delays, pause/resume/stop, and ownership-only deletion rule.
 - Checks live like and repost controls before acting. In live mode it unlikes active likes, undoes active reposts, then deletes only when the visible author link matches the account username.
 - Verifies each action in the page before moving forward. Missing or ambiguous controls are skipped or stop the run safely.

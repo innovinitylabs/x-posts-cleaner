@@ -23,6 +23,7 @@
     <p class="hint" id="importInfo">Import either or both files. IDs are deduplicated.</p>
     <h2 class="sectionTitle">Actions</h2>
     <div class="checks">
+      <label><input id="includeArchiveReposts" type="checkbox" checked> Include archive repost entries (`RT @…`)</label>
       <label><input id="archiveUnlike" type="checkbox" checked> Unlike posts currently liked</label>
       <label><input id="archiveUndo" type="checkbox" checked> Undo reposts currently active</label>
       <label><input id="archiveDelete" type="checkbox" checked> Delete only posts owned by this account</label>
@@ -35,6 +36,7 @@
   <section class="card panel hidden" id="timelinePanel" role="tabpanel" aria-labelledby="timelineTab">
     <h2>Timeline actions</h2>
     <div class="checks">
+      <label><input id="unlikePosts" type="checkbox"> Unlike posts currently liked</label>
       <label><input id="deleteTweets" type="checkbox" checked> Delete my posts</label>
       <label><input id="deleteReposts" type="checkbox" checked> Undo my reposts</label>
       <label><input id="protectReposts" type="checkbox"> Apply keyword protection to reposts</label>

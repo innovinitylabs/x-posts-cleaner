@@ -9,19 +9,19 @@ function range(minId, maxId) {
   return { minDelay: min, maxDelay: max };
 }
 function archivePrefsFromForm() {
-  return { unlike: $("archiveUnlike").checked, undoRepost: $("archiveUndo").checked, deleteOwn: $("archiveDelete").checked, reuseSameTab: $("reuseTab").checked, ...range("archiveMin", "archiveMax") };
+  return { includeArchiveReposts: $("includeArchiveReposts").checked, unlike: $("archiveUnlike").checked, undoRepost: $("archiveUndo").checked, deleteOwn: $("archiveDelete").checked, reuseSameTab: $("reuseTab").checked, ...range("archiveMin", "archiveMax") };
 }
 function timelinePrefsFromForm() {
-  return { deleteTweets: $("deleteTweets").checked, deleteReposts: $("deleteReposts").checked, protectReposts: $("protectReposts").checked, deleteBefore: $("deleteBefore").value, deleteAfter: $("deleteAfter").value, protectedKeywords: $("protectedKeywords").value, keywordMatchType: $("keywordMatchType").value, replyMode: $("replyMode").value, ...range("timelineMin", "timelineMax") };
+  return { unlikePosts: $("unlikePosts").checked, deleteTweets: $("deleteTweets").checked, deleteReposts: $("deleteReposts").checked, protectReposts: $("protectReposts").checked, deleteBefore: $("deleteBefore").value, deleteAfter: $("deleteAfter").value, protectedKeywords: $("protectedKeywords").value, keywordMatchType: $("keywordMatchType").value, replyMode: $("replyMode").value, ...range("timelineMin", "timelineMax") };
 }
 function hydrate(s) {
   const a=s.archivePrefs||{}, t=s.timelinePrefs||{};
   if (s.username) $("username").value=s.username;
   $("dryRun").checked = s.dryRun !== false;
-  $("archiveUnlike").checked=a.unlike !== false; $("archiveUndo").checked=a.undoRepost !== false; $("archiveDelete").checked=a.deleteOwn !== false;
+  $("includeArchiveReposts").checked=a.includeArchiveReposts !== false; $("archiveUnlike").checked=a.unlike !== false; $("archiveUndo").checked=a.undoRepost !== false; $("archiveDelete").checked=a.deleteOwn !== false;
   $("reuseTab").checked=a.reuseSameTab !== false; $("newTab").checked=a.reuseSameTab === false;
   $("archiveMin").value=String(a.minDelay||30); $("archiveMax").value=String(a.maxDelay||90);
-  $("deleteTweets").checked=t.deleteTweets !== false; $("deleteReposts").checked=t.deleteReposts !== false; $("protectReposts").checked=!!t.protectReposts;
+  $("unlikePosts").checked=!!t.unlikePosts; $("deleteTweets").checked=t.deleteTweets !== false; $("deleteReposts").checked=t.deleteReposts !== false; $("protectReposts").checked=!!t.protectReposts;
   $("deleteBefore").value=t.deleteBefore||""; $("deleteAfter").value=t.deleteAfter||""; $("protectedKeywords").value=t.protectedKeywords||"";
   $("keywordMatchType").value=t.keywordMatchType||"partial"; $("replyMode").value=t.replyMode||"all";
   $("timelineMin").value=String(t.minDelay||30); $("timelineMax").value=String(t.maxDelay||90);
@@ -45,9 +45,9 @@ function switchTab(name) {
 }
 $("archiveTab").onclick=()=>switchTab("archive"); $("timelineTab").onclick=()=>switchTab("timeline");
 function persistPrefs(){clearTimeout(saveTimer);saveTimer=setTimeout(()=>send("SAVE_PREFS",{archivePrefs:archivePrefsFromForm(),timelinePrefs:timelinePrefsFromForm()}),250);}
-for(const id of ["archiveUnlike","archiveUndo","archiveDelete","reuseTab","newTab","archiveMin","archiveMax","deleteTweets","deleteReposts","protectReposts","deleteBefore","deleteAfter","protectedKeywords","keywordMatchType","replyMode","timelineMin","timelineMax"]) $(id).addEventListener("change",persistPrefs);
+for(const id of ["includeArchiveReposts","archiveUnlike","archiveUndo","archiveDelete","reuseTab","newTab","archiveMin","archiveMax","unlikePosts","deleteTweets","deleteReposts","protectReposts","deleteBefore","deleteAfter","protectedKeywords","keywordMatchType","replyMode","timelineMin","timelineMax"]) $(id).addEventListener("change",persistPrefs);
 $("protectedKeywords").addEventListener("input",persistPrefs); $("archiveMin").addEventListener("input",persistPrefs); $("archiveMax").addEventListener("input",persistPrefs); $("timelineMin").addEventListener("input",persistPrefs); $("timelineMax").addEventListener("input",persistPrefs);
-$("tweetsFile").addEventListener("change",async e=>{const f=e.target.files[0];if(!f)return;$("importInfo").textContent=`Reading ${f.name}…`;const result=await send("IMPORT",{text:await f.text(),kind:"tweet"});$("importInfo").textContent=result.ok?`Imported ${result.count.toLocaleString()} tweets; queue now has ${result.total.toLocaleString()} items.`:result.error;});
+$("tweetsFile").addEventListener("change",async e=>{const f=e.target.files[0];if(!f)return;$("importInfo").textContent=`Reading ${f.name}…`;const result=await send("IMPORT",{text:await f.text(),kind:"tweet",includeArchiveReposts:$("includeArchiveReposts").checked});$("importInfo").textContent=result.ok?`Imported ${result.count.toLocaleString()} tweets${result.omitted?`; excluded ${result.omitted.toLocaleString()} repost entries`:""}; queue now has ${result.total.toLocaleString()} items.`:result.error;});
 $("likesFile").addEventListener("change",async e=>{const f=e.target.files[0];if(!f)return;$("importInfo").textContent=`Reading ${f.name}…`;const result=await send("IMPORT",{text:await f.text(),kind:"like"});$("importInfo").textContent=result.ok?`Imported ${result.count.toLocaleString()} likes; queue now has ${result.total.toLocaleString()} items.`:result.error;});
 $("startArchive").onclick=async()=>{const tabs=await chrome.tabs.query({active:true,lastFocusedWindow:true});const archivePrefs=archivePrefsFromForm();const result=await send("START",{username:$("username").value.trim().replace(/^@/,""),dryRun:$("dryRun").checked,reuseTabId:tabs[0]?.id,archivePrefs});if(!result.ok)$("notice").textContent=result.error;};
 $("startTimeline").onclick=async()=>{const timelinePrefs=timelinePrefsFromForm();if(timelinePrefs.deleteBefore&&timelinePrefs.deleteAfter&&timelinePrefs.deleteAfter>=timelinePrefs.deleteBefore){$("notice").textContent="The after date must be earlier than the before date.";return;}const tabs=await chrome.tabs.query({active:true,lastFocusedWindow:true});const result=await send("START_LOADED",{username:$("username").value.trim().replace(/^@/,""),dryRun:$("dryRun").checked,tabId:tabs[0]?.id,timelinePrefs});if(!result.ok)$("notice").textContent=result.error;};

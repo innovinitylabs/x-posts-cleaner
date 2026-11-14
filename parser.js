@@ -18,7 +18,16 @@
       const id = String(data.id_str || data.id || data.tweetId || "").trim();
       if (!/^\d{5,25}$/.test(id) || seen.has(id)) continue;
       seen.add(id);
-      records.push({ id, kind: kind || (row.like ? "like" : "tweet") });
+      const text = String(data.full_text || data.fullText || data.text || "");
+      // Twitter's export stores many older repost records as text beginning
+      // "RT @..." while leaving `retweeted` false. Keep that signal so the
+      // runner never mistakes one for a normal post eligible for deletion.
+      const archiveRepost = !!data.retweeted || /^RT\s+@/i.test(text);
+      records.push({
+        id,
+        kind: kind || (row.like ? "like" : "tweet"),
+        archiveRepost
+      });
     }
     if (!records.length) throw new Error("No valid post IDs were found. Choose tweets.js or like.js from the extracted X archive.");
     return records;

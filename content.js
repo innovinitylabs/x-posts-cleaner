@@ -127,28 +127,40 @@ async function run(m) {
   const likeState = stateButton(article, "like"), repostState = stateButton(article, "repost");
   if ((actions.unlike && likeState === "unknown") || repostState === "unknown") return { skipped: 1, message: `Could not verify current controls for ${item.id}; skipped safely.` };
   const repostActive = repostState === "on";
+  const archiveRepost = !timeline && item.archiveRepost === true;
   let planned = [];
   if (timeline) {
     if (!passesDate(article, timeline)) return { skipped: 1, message: `Skipped ${item.id}: outside the selected date range or date unavailable.` };
+    if (timeline.unlikePosts && likeState === "on") planned.push("unlike");
     if (repostActive) {
       if (!timeline.deleteReposts) return { skipped: 1, message: `Skipped repost ${item.id}: repost cleanup is disabled.` };
       if (timeline.protectReposts) { const keyword = protectedKeyword(article, timeline.protectedKeywords, timeline.keywordMatchType); if (keyword) return { skipped: 1, message: `Kept repost ${item.id}: protected keyword “${keyword}”.` }; }
       planned.push("undo repost");
-    } else {
-      if (!timeline.deleteTweets || !own) return { skipped: 1, message: `Skipped ${item.id}: not an owned post selected for deletion.` };
+    } else if (timeline.deleteTweets && own) {
       if (!passesReplyMode(article, username, timeline.replyMode)) return { skipped: 1, message: `Skipped ${item.id}: excluded by reply mode (${timeline.replyMode}).` };
       const keyword = protectedKeyword(article, timeline.protectedKeywords, timeline.keywordMatchType);
       if (keyword) return { skipped: 1, message: `Kept post ${item.id}: protected keyword “${keyword}”.` };
       planned.push("delete own post");
+    } else if (!planned.length) {
+      return { skipped: 1, message: `Skipped ${item.id}: not an eligible repost, liked post, or owned post selected for deletion.` };
     }
   } else {
     if (actions.unlike && likeState === "on") planned.push("unlike");
     if (actions.undoRepost && repostActive) planned.push("undo repost");
-    if (actions.deleteOwn && own) planned.push("delete own post");
+    // An RT entry in tweets.js is a repost candidate, even when X no longer
+    // renders an active unretweet button. Do not turn that ambiguity into a
+    // deletion of a post that happens to be owned by the account.
+    if (actions.deleteOwn && own && !archiveRepost) planned.push("delete own post");
+    if (archiveRepost && !repostActive) {
+      return {
+        skipped: 1,
+        message: `Skipped archive repost ${item.id}: X does not currently show an active Undo repost control, so no delete was attempted.`
+      };
+    }
   }
   if (dryRun) return { skipped: planned.length ? 0 : 1, message: `DRY RUN ${item.id}: ${planned.length ? `would ${planned.join(", then ")}` : "no enabled actions match current state"}; ownership ${own ? "verified" : "not yours"}.` };
   let changes = [];
-  if (!timeline && actions.unlike && likeState === "on") {
+  if ((timeline ? timeline.unlikePosts : actions.unlike) && likeState === "on") {
     const control = button(article, "like", true); if (!control) return { errors: 1, message: `Unlike control disappeared for ${item.id}; stopped safely.` };
     control.click();
     if (!await waitFor(() => stateButton(findArticle(item.id) || article, "like") === "off", 8000)) return { challenge: !!blockedPage(), errors: 1, message: `Unlike did not verify for ${item.id}; stopped safely.` };
@@ -165,7 +177,9 @@ async function run(m) {
     await sleep(700);
   }
   if (cancelled(version)) return { ...countChanges(changes), cancelled: true, message: `Paused or stopped while processing ${item.id}.` };
-  const shouldDelete = timeline ? !repostActive && planned.includes("delete own post") : actions.deleteOwn && own;
+  const shouldDelete = timeline
+    ? !repostActive && planned.includes("delete own post")
+    : actions.deleteOwn && own && !archiveRepost;
   if (shouldDelete) {
     article = findArticle(item.id) || article;
     if (!isOwner(article, username, item.id)) return { ...countChanges(changes), skipped: 1, message: `Ownership could not be reconfirmed for ${item.id}; delete skipped.` };

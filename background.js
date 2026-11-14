@@ -1,6 +1,6 @@
 importScripts("parser.js");
 const KEY = "cleanerState";
-const DEFAULTS = { status: "idle", queue: [], index: 0, logs: [], counts: { done: 0, unliked: 0, repostsUndone: 0, deleted: 0, skipped: 0, errors: 0 }, dryRun: true, actions: { unlike: true, undoRepost: true, deleteOwn: true }, username: "", configVersion: 3, minDelay: 30, maxDelay: 90, archivePrefs: { unlike: true, undoRepost: true, deleteOwn: true, reuseSameTab: true, minDelay: 30, maxDelay: 90 }, timelinePrefs: { deleteTweets: true, deleteReposts: true, deleteBefore: "", deleteAfter: "", protectedKeywords: "", keywordMatchType: "partial", replyMode: "all", protectReposts: false, minDelay: 30, maxDelay: 90 }, tabId: null, runToken: 0, processing: false, mode: "archive", reuseSameTab: true, pausedArchive: null, loadedSeen: [], loadedDiscovered: [], loadedStats: { processed: 0, total: 0, deleted: 0, unliked: 0, repostsUndone: 0, skipped: 0, errors: 0 } };
+const DEFAULTS = { status: "idle", queue: [], index: 0, logs: [], counts: { done: 0, unliked: 0, repostsUndone: 0, deleted: 0, skipped: 0, errors: 0 }, dryRun: true, actions: { unlike: true, undoRepost: true, deleteOwn: true }, username: "", configVersion: 5, minDelay: 30, maxDelay: 90, archivePrefs: { includeArchiveReposts: true, unlike: true, undoRepost: true, deleteOwn: true, reuseSameTab: true, minDelay: 30, maxDelay: 90 }, timelinePrefs: { unlikePosts: false, deleteTweets: true, deleteReposts: true, deleteBefore: "", deleteAfter: "", protectedKeywords: "", keywordMatchType: "partial", replyMode: "all", protectReposts: false, minDelay: 30, maxDelay: 90 }, tabId: null, runToken: 0, processing: false, mode: "archive", reuseSameTab: true, pausedArchive: null, loadedSeen: [], loadedDiscovered: [], loadedStats: { processed: 0, total: 0, deleted: 0, unliked: 0, repostsUndone: 0, skipped: 0, errors: 0 } };
 async function getState() {
   const x = await chrome.storage.local.get(KEY); const stored = x[KEY] || {}; const state = { ...DEFAULTS, ...stored };
   const version = Number(stored.configVersion || 0);
@@ -12,6 +12,14 @@ async function getState() {
     state.archivePrefs.minDelay = minDelay; state.archivePrefs.maxDelay = maxDelay;
     state.timelinePrefs.minDelay = minDelay; state.timelinePrefs.maxDelay = maxDelay;
     state.configVersion = 3; await chrome.storage.local.set({ [KEY]: state });
+  }
+  if (version < 4) {
+    state.timelinePrefs.unlikePosts = false;
+    state.configVersion = 4; await chrome.storage.local.set({ [KEY]: state });
+  }
+  if (version < 5) {
+    state.archivePrefs.includeArchiveReposts = true;
+    state.configVersion = 5; await chrome.storage.local.set({ [KEY]: state });
   }
   return state;
 }
@@ -51,9 +59,18 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
     if (m.type === "CLEAR_LOGS") { s.logs = []; await save(s); reply({ ok: true }); await broadcast(); return; }
     if (m.type === "IMPORT") {
       try {
-        const rows = ArchiveParser.parseArchiveText(m.text, m.kind);
-        const merged = new Map((s.queue || []).map(x => [x.id, x])); rows.forEach(x => merged.set(x.id, x));
-        s.queue = [...merged.values()]; s.index = 0; s.status = "idle"; s.mode = "archive"; s.pausedArchive = null; s.counts = { ...DEFAULTS.counts }; addLog(s, `Imported ${rows.length.toLocaleString()} unique ${m.kind === "like" ? "likes" : "tweets"}; queue has ${s.queue.length.toLocaleString()} items.`); await save(s); reply({ ok: true, count: rows.length, total: s.queue.length }); await broadcast();
+        const parsed = ArchiveParser.parseArchiveText(m.text, m.kind);
+        const rows = m.kind === "tweet" && m.includeArchiveReposts === false
+          ? parsed.filter(item => !item.archiveRepost)
+          : parsed;
+        // Re-importing a file replaces that file's prior contribution. This
+        // lets the user switch the RT filter without retaining stale reposts.
+        const merged = new Map((s.queue || []).filter(item => item.kind !== m.kind).map(x => [x.id, x]));
+        rows.forEach(x => merged.set(x.id, x));
+        s.queue = [...merged.values()]; s.index = 0; s.status = "idle"; s.mode = "archive"; s.pausedArchive = null; s.counts = { ...DEFAULTS.counts };
+        const omitted = parsed.length - rows.length;
+        addLog(s, `Imported ${rows.length.toLocaleString()} ${m.kind === "like" ? "likes" : "tweets"}${omitted ? `; omitted ${omitted.toLocaleString()} archive repost entries` : ""}. Queue has ${s.queue.length.toLocaleString()} items.`);
+        await save(s); reply({ ok: true, count: rows.length, omitted, total: s.queue.length }); await broadcast();
       } catch (e) { reply({ ok: false, error: e.message }); } return;
     }
     if (m.type === "START") {
@@ -72,7 +89,7 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
       if (s.status === "running") { reply({ ok: false, error: "Pause or stop the current run first." }); return; }
       const tab = await chrome.tabs.get(m.tabId).catch(() => null);
       if (!tab || !/^https:\/\/(www\.)?(x|twitter)\.com\//i.test(tab.url || "")) { reply({ ok: false, error: "Open X on the page whose loaded posts you want to clean." }); return; }
-      s.mode = "loaded"; s.username = m.username; s.tabId = tab.id; s.dryRun = m.dryRun !== false; s.timelinePrefs = { ...s.timelinePrefs, ...(m.timelinePrefs || {}) }; s.actions = { unlike: false, undoRepost: !!s.timelinePrefs.deleteReposts, deleteOwn: !!s.timelinePrefs.deleteTweets };
+      s.mode = "loaded"; s.username = m.username; s.tabId = tab.id; s.dryRun = m.dryRun !== false; s.timelinePrefs = { ...s.timelinePrefs, ...(m.timelinePrefs || {}) }; s.actions = { unlike: !!s.timelinePrefs.unlikePosts, undoRepost: !!s.timelinePrefs.deleteReposts, deleteOwn: !!s.timelinePrefs.deleteTweets };
       s.minDelay = Math.max(1, Number(s.timelinePrefs.minDelay) || 30); s.maxDelay = Math.max(s.minDelay, Number(s.timelinePrefs.maxDelay) || 90);
       s.loadedSeen = []; s.loadedDiscovered = []; s.loadedStats = { ...DEFAULTS.loadedStats }; s.status = "running"; s.runToken++;
       addLog(s, s.dryRun ? "Started dry-run scan of posts currently loaded on this X page." : "Started live cleanup of posts currently loaded on this X page."); await save(s); reply({ ok: true });
