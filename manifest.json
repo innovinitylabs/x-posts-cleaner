@@ -3,7 +3,7 @@
   "name": "X Archive Cleaner",
   "version": "1.0.0",
   "description": "Review and clean your X archive through the visible X interface.",
-  "permissions": ["storage", "tabs", "alarms"],
+  "permissions": ["storage", "tabs", "alarms", "unlimitedStorage"],
   "host_permissions": ["https://x.com/*", "https://twitter.com/*"],
   "action": {"default_title": "X Archive Cleaner", "default_popup": "popup.html"},
   "background": {"service_worker": "background.js"},

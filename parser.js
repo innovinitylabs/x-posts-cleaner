@@ -9,10 +9,26 @@
     let parsed;
     try { parsed = JSON.parse(source.slice(start).trim().replace(/;\s*$/, "")); }
     catch (e) { throw new Error("Could not parse the archive JSON: " + e.message); }
-    const rows = Array.isArray(parsed) ? parsed : Array.isArray(parsed.tweets) ? parsed.tweets : Array.isArray(parsed.likes) ? parsed.likes : null;
+    const rows = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed.tweets) ? parsed.tweets
+      : Array.isArray(parsed.likes) ? parsed.likes
+      : Array.isArray(parsed.posts) ? parsed.posts
+      : Array.isArray(parsed.data) ? parsed.data
+      : Array.isArray(parsed.items) ? parsed.items
+      : null;
     if (!rows) throw new Error("Expected a Twitter archive array, for example window.YTD.tweets.part0 = [...].");
     const seen = new Set(), records = [];
     for (const row of rows) {
+      if (typeof row === "string" || typeof row === "number") {
+        const raw = String(row).trim();
+        const urlMatch = raw.match(/\/status\/(\d{5,25})/);
+        const id = urlMatch ? urlMatch[1] : raw;
+        if (!/^\d{5,25}$/.test(id) || seen.has(id)) continue;
+        seen.add(id);
+        records.push({ id, kind: kind || "tweet", archiveRepost: false });
+        continue;
+      }
       const data = row && (row.tweet || row.like || row);
       if (!data || typeof data !== "object") continue;
       const id = String(data.id_str || data.id || data.tweetId || "").trim();

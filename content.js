@@ -4,6 +4,54 @@ let waitTimer = null;
 function cancelled(version) { return version !== cancelVersion; }
 const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
 const textOf = el => (el?.innerText || el?.getAttribute?.("aria-label") || "").trim();
+function nonTweetPrimaryText() {
+  const root = document.querySelector('[data-testid="primaryColumn"]') || document.querySelector("main") || document.body;
+  if (!root) return "";
+  const parts = [];
+  const walk = node => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const t = node.nodeValue?.trim();
+      if (t) parts.push(t);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    if (node.matches('article[data-testid="tweet"], script, style, noscript')) return;
+    for (const child of node.childNodes) walk(child);
+  };
+  walk(root);
+  return parts.join(" ").toLowerCase();
+}
+function loggedOutPage() {
+  const path = location.pathname.toLowerCase();
+  if (/^\/(login|i\/flow\/login|i\/flow\/signup)(?:\/|$)/.test(path)) return true;
+  if (document.querySelector('[role="dialog"] input[autocomplete="username"], [data-testid="loginButton"], [data-testid="login"]')) return true;
+  if (document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"], [data-testid="AppTabBar_Home_Link"], [data-testid="DashButton_ProfileIcon_Link"]')) return false;
+  return /\b(sign in to x|log in to x)\b/i.test(nonTweetPrimaryText());
+}
+function transientErrorPage() {
+  const text = nonTweetPrimaryText();
+  return /something went wrong|try reloading/.test(text);
+}
+function retryButton() {
+  const root = document.querySelector('[data-testid="primaryColumn"]') || document.querySelector("main");
+  if (!root) return null;
+  return [...root.querySelectorAll("button")].find(b => visible(b) && /^retry$/i.test((b.innerText || "").trim()));
+}
+function confirmedEmptyPostPage() {
+  const primary = document.querySelector('[data-testid="primaryColumn"]') || document.querySelector("main");
+  if (!primary) return "";
+  if (primary.querySelector('[role="progressbar"]')) return "";
+  const text = nonTweetPrimaryText();
+  if (/hmm\.{0,3}\s*this page doesn[’']t exist|this page doesn[’']t exist/.test(text)) return "page does not exist";
+  if (/this (post|tweet) (was|has been) deleted/.test(text)) return "post was deleted";
+  if (/this (post|tweet) is unavailable|this (post|tweet) is no longer available/.test(text)) return "post is unavailable";
+  if (/account (that )?no longer exists|this account doesn[’']t exist/.test(text)) return "account no longer exists";
+  if (/suspended account|account suspended/.test(text)) return "account suspended";
+  if (/unable to view this (post|tweet)|these posts are protected|limits who can view their posts/.test(text)) return "post cannot be viewed";
+  if (/violated the (x|twitter) rules/.test(text)) return "post removed for rules";
+  if (primary.querySelector('[data-testid="emptyState"], [data-testid="error-detail"]') && !transientErrorPage() && !loggedOutPage()) return "empty state";
+  return "";
+}
 function blockedPage() {
   const url = location.pathname.toLowerCase();
   if (/captcha|challenge|account\/access|login_challenge|suspended/.test(url)) return "challenge";
@@ -14,6 +62,71 @@ function blockedPage() {
 }
 function findArticle(id) {
   return [...document.querySelectorAll('article[data-testid="tweet"]')].find(a => { const time=a.querySelector("time"); return time && [...a.querySelectorAll('a[href*="/status/"]')].some(x => x.contains(time) && new RegExp(`/status/${id}(?:$|[?#])`).test(x.getAttribute("href") || "")); });
+}
+function redirectedStatusId(originalId) {
+  const m = location.pathname.match(/\/status\/(\d+)(?:$|[/?#])/);
+  return m && m[1] !== String(originalId) ? m[1] : "";
+}
+function findTargetPost(id) {
+  const direct = findArticle(id);
+  if (direct) return { article: direct, id: String(id) };
+  const altId = redirectedStatusId(id);
+  if (altId) {
+    const redirected = findArticle(altId);
+    if (redirected) return { article: redirected, id: altId };
+  }
+  return null;
+}
+async function waitForPostOrState(id, version, ms = 12000) {
+  const start = Date.now();
+  const end = start + ms;
+  let retried = false;
+  while (Date.now() < end) {
+    if (cancelled(version)) return { status: "cancelled" };
+    const block = blockedPage();
+    if (block) return { status: "blocked", block };
+    if (loggedOutPage()) return { status: "loggedOut" };
+    const target = findTargetPost(id);
+    if (target) return { status: "found", ...target };
+    if (Date.now() - start >= 1000) {
+      if (transientErrorPage()) {
+        const retry = !retried && retryButton();
+        if (retry) {
+          retried = true;
+          retry.click();
+          await sleep(1500);
+          continue;
+        }
+        return { status: "transient" };
+      }
+      const emptyReason = confirmedEmptyPostPage();
+      if (emptyReason) {
+        await sleep(300);
+        if (cancelled(version)) return { status: "cancelled" };
+        const late = findTargetPost(id);
+        if (late) return { status: "found", ...late };
+        const lateBlock = blockedPage();
+        if (lateBlock) return { status: "blocked", block: lateBlock };
+        if (loggedOutPage()) return { status: "loggedOut" };
+        if (transientErrorPage()) return { status: "transient" };
+        return { status: "unavailable", reason: emptyReason };
+      }
+    }
+    await sleep(250);
+  }
+  if (cancelled(version)) return { status: "cancelled" };
+  const block = blockedPage();
+  if (block) return { status: "blocked", block };
+  if (loggedOutPage()) return { status: "loggedOut" };
+  if (transientErrorPage()) return { status: "transient" };
+  const emptyReason = confirmedEmptyPostPage();
+  if (emptyReason) return { status: "unavailable", reason: emptyReason };
+  const hasAppShell = !!document.querySelector('[data-testid="primaryColumn"], main');
+  const hasLoadingSpinner = !!document.querySelector('[data-testid="primaryColumn"] [role="progressbar"]');
+  if (hasAppShell && !hasLoadingSpinner) {
+    return { status: "unavailable", reason: "did not render or is unavailable" };
+  }
+  return { status: "transient" };
 }
 function stateButton(article, type) {
   if (type === "like") return article.querySelector('button[data-testid="unlike"]') ? "on" : article.querySelector('button[data-testid="like"]') ? "off" : "unknown";
@@ -118,14 +231,23 @@ async function run(m) {
   const timeline = m.timelinePrefs || null;
   const pageBlock = blockedPage();
   if (pageBlock) return { challenge: pageBlock === "challenge", rateLimited: pageBlock === "rate", message: `Stopped: X appears to show a ${pageBlock === "rate" ? "rate limit" : "security challenge"}.` };
-  let article = await waitFor(() => findArticle(item.id), 12000).then(() => findArticle(item.id));
-  if (!article) return { skipped: 1, message: `Post ${item.id} did not render or is unavailable; skipped.` };
+  if (loggedOutPage()) return { challenge: true, message: "Stopped: X appears to be signed out. Sign in to your X account, then resume." };
+  const lookup = await waitForPostOrState(item.id, version, 12000);
+  if (lookup.status === "cancelled") return { cancelled: true, message: `Paused or stopped while loading ${item.id}.` };
+  if (lookup.status === "blocked") return { challenge: lookup.block === "challenge", rateLimited: lookup.block === "rate", message: `Stopped: X appears to show a ${lookup.block === "rate" ? "rate limit" : "security challenge"}.` };
+  if (lookup.status === "loggedOut") return { challenge: true, message: "Stopped: X appears to be signed out. Sign in to your X account, then resume." };
+  if (lookup.status === "transient") return { skipped: 1, transient: true, message: `X showed a temporary loading error for ${item.id}; skipped without marking done.` };
+  if (lookup.status !== "found") return { skipped: 1, unavailable: true, message: `Post ${item.id} is already empty or unavailable (${lookup.reason}); skipped.` };
+  let article = lookup.article;
+  const targetId = lookup.id;
   if (cancelled(version)) return { cancelled: true, message: `Paused or stopped while loading ${item.id}.` };
   article.scrollIntoView({ block: "center", behavior: "instant" }); await sleep(500);
   if (cancelled(version)) return { cancelled: true, message: `Paused or stopped while inspecting ${item.id}.` };
-  const own = isOwner(article, username, item.id);
+  const own = isOwner(article, username, targetId);
   const likeState = stateButton(article, "like"), repostState = stateButton(article, "repost");
-  if ((actions.unlike && likeState === "unknown") || repostState === "unknown") return { skipped: 1, message: `Could not verify current controls for ${item.id}; skipped safely.` };
+  const checkUnlike = timeline ? !!timeline.unlikePosts : !!actions.unlike;
+  const checkUndoRepost = timeline ? true : !!actions.undoRepost;
+  if ((checkUnlike && likeState === "unknown") || (checkUndoRepost && repostState === "unknown")) return { skipped: 1, message: `Could not verify current controls for ${item.id}; skipped safely.` };
   const repostActive = repostState === "on";
   const archiveRepost = !timeline && item.archiveRepost === true;
   let planned = [];
@@ -151,9 +273,14 @@ async function run(m) {
     // renders an active unretweet button. Do not turn that ambiguity into a
     // deletion of a post that happens to be owned by the account.
     if (actions.deleteOwn && own && !archiveRepost) planned.push("delete own post");
-    if (archiveRepost && !repostActive) {
+    if (archiveRepost && !repostActive && !planned.length) {
       return {
         skipped: 1,
+        verified: {
+          unliked: !!actions.unlike && likeState === "off",
+          unreposted: !!actions.undoRepost && repostState === "off",
+          noDelete: !!actions.deleteOwn
+        },
         message: `Skipped archive repost ${item.id}: X does not currently show an active Undo repost control, so no delete was attempted.`
       };
     }
@@ -163,12 +290,12 @@ async function run(m) {
   if ((timeline ? timeline.unlikePosts : actions.unlike) && likeState === "on") {
     const control = button(article, "like", true); if (!control) return { errors: 1, message: `Unlike control disappeared for ${item.id}; stopped safely.` };
     control.click();
-    if (!await waitFor(() => stateButton(findArticle(item.id) || article, "like") === "off", 8000)) return { challenge: !!blockedPage(), errors: 1, message: `Unlike did not verify for ${item.id}; stopped safely.` };
+    if (!await waitFor(() => stateButton(findArticle(targetId) || article, "like") === "off", 8000)) return { challenge: !!blockedPage(), errors: 1, message: `Unlike did not verify for ${item.id}; stopped safely.` };
     changes.push("unliked"); await sleep(900);
   }
   if (cancelled(version)) return { ...countChanges(changes), cancelled: true, message: `Paused or stopped while processing ${item.id}.` };
   if (repostActive && (timeline ? timeline.deleteReposts : actions.undoRepost)) {
-    const result = await undoRepostControl(item.id, version);
+    const result = await undoRepostControl(targetId, version);
     if (result.cancelled) return { ...countChanges(changes), cancelled: true, message: `Paused or stopped before confirming repost removal of ${item.id}.` };
     if (result.challenge) return { ...countChanges(changes), challenge: true, message: `X displayed a challenge while removing repost ${item.id}.` };
     if (!result.ok) return { ...countChanges(changes), errors: 1, message: `${result.error} Item ${item.id} was not advanced.` };
@@ -181,8 +308,19 @@ async function run(m) {
     ? !repostActive && planned.includes("delete own post")
     : actions.deleteOwn && own && !archiveRepost;
   if (shouldDelete) {
-    article = findArticle(item.id) || article;
-    if (!isOwner(article, username, item.id)) return { ...countChanges(changes), skipped: 1, message: `Ownership could not be reconfirmed for ${item.id}; delete skipped.` };
+    article = findArticle(targetId) || article;
+    if (!isOwner(article, username, targetId)) {
+      return {
+        ...countChanges(changes),
+        skipped: 1,
+        verified: timeline ? undefined : {
+          unliked: !!actions.unlike && (likeState === "off" || changes.includes("unliked")),
+          unreposted: !!actions.undoRepost && (repostState === "off" || changes.includes("repostUndone")),
+          noDelete: false
+        },
+        message: `Ownership could not be reconfirmed for ${item.id}; delete skipped.`
+      };
+    }
     let deleted = false;
     for (let attempt = 1; attempt <= 4 && !deleted; attempt++) {
       if (cancelled(version)) return { ...countChanges(changes), cancelled: true, message: `Paused or stopped before deleting ${item.id}.` };
@@ -196,13 +334,22 @@ async function run(m) {
       if (!confirm || !visible(confirm)) { document.body.click(); await sleep(500); continue; }
       if (cancelled(version)) { document.body.click(); return { ...countChanges(changes), cancelled: true, message: `Paused or stopped before confirming deletion of ${item.id}.` }; }
       confirm.click();
-      if (await waitFor(() => !findArticle(item.id) || /Post deleted|Your post was deleted/i.test(document.body.innerText), 10000)) { deleted = true; changes.push("deleted"); }
+      if (await waitFor(() => !findArticle(targetId) || /Post deleted|Your post was deleted/i.test(document.body.innerText), 10000)) { deleted = true; changes.push("deleted"); }
       else if (blockedPage()) return { ...countChanges(changes), challenge: true, message: `X displayed a challenge while deleting ${item.id}.` };
       else return { ...countChanges(changes), errors: 1, message: `X did not visibly confirm deletion for ${item.id}; no further deletion attempt was made.` };
     }
     if (!deleted) return { ...countChanges(changes), errors: 1, message: `Delete did not verify after four attempts for ${item.id}.` };
   }
-  return { ...countChanges(changes), skipped: changes.length ? 0 : 1, message: `${changes.length ? `Verified ${changes.join(", ")}` : "No changes needed"} for ${item.id}${own ? " (account ownership verified)" : ""}.` };
+  const verified = timeline ? undefined : (
+    changes.includes("deleted")
+      ? { gone: true }
+      : {
+          unliked: !!actions.unlike && (likeState === "off" || changes.includes("unliked")),
+          unreposted: !!actions.undoRepost && (repostState === "off" || changes.includes("repostUndone")),
+          noDelete: !!actions.deleteOwn && (!own || archiveRepost)
+        }
+  );
+  return { ...countChanges(changes), skipped: changes.length ? 0 : 1, verified, message: `${changes.length ? `Verified ${changes.join(", ")}` : "No changes needed"} for ${item.id}${own ? " (account ownership verified)" : ""}.` };
 }
 function loadedArticleId(article) {
   const time = article.querySelector("time");
@@ -248,6 +395,9 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
   if (m.type === "CANCEL") { cancelVersion++; if (waitTimer) clearTimeout(waitTimer); waitTimer = null; respond({ ok: true }); return; }
   if (m.type === "WAIT_NEXT") { const version = cancelVersion; if (waitTimer) clearTimeout(waitTimer); waitTimer = setTimeout(() => { waitTimer = null; if (!cancelled(version)) chrome.runtime.sendMessage({ type: "NEXT_ITEM_READY", runToken: m.runToken }); }, Math.max(0, Number(m.delayMs) || 0)); respond({ ok: true }); return; }
   if (m.type === "CLEAN_LOADED") { cleanLoaded(m).catch(e => chrome.runtime.sendMessage({ type: "LOADED_ITEM", itemId: "", runToken: m.runToken, result: { errors: 1, message: `Loaded-page scan error: ${e.message}` } })); respond({ ok: true }); return true; }
-  if (m.type === "CHECK_PAGE") { if (/\/status\/\d+/.test(location.pathname)) chrome.runtime.sendMessage({ type: "PAGE_READY" }); respond({ ok: true }); return; }
+  if (m.type === "CHECK_PAGE") { if (/\/status\/\d+/.test(location.pathname)) chrome.runtime.sendMessage({ type: "PAGE_READY" }).catch(() => {}); respond({ ok: true }); return; }
   if (m.type === "PROCESS") { run(m).then(result => chrome.runtime.sendMessage({ type: "ITEM_RESULT", itemId: m.item.id, runToken: m.runToken, result })).catch(e => chrome.runtime.sendMessage({ type: "ITEM_RESULT", itemId: m.item.id, runToken: m.runToken, result: { errors: 1, message: `Page processing error: ${e.message}` } })); respond({ ok: true }); return true; }
 });
+if (/\/status\/\d+/.test(location.pathname)) {
+  chrome.runtime.sendMessage({ type: "PAGE_READY" }).catch(() => {});
+}
