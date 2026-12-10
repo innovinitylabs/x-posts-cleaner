@@ -3,7 +3,25 @@ let cancelVersion = 0;
 let waitTimer = null;
 function cancelled(version) { return version !== cancelVersion; }
 const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
-const textOf = el => (el?.innerText || el?.getAttribute?.("aria-label") || "").trim();
+const textOf = el => (el?.innerText || el?.textContent || el?.getAttribute?.("aria-label") || "").trim();
+function articleStatusLink(article) {
+  if (!article) return null;
+  const time = article.querySelector("time");
+  if (time) {
+    const byTime = [...article.querySelectorAll('a[href*="/status/"]')].find(a => a.contains(time));
+    if (byTime) return byTime;
+  }
+  return [...article.querySelectorAll('a[href*="/status/"]')].find(a => {
+    if (a.closest("article") !== article || a.closest("form") || a.closest('[data-testid="quoteTweet"]')) return false;
+    const href = a.getAttribute("href") || "";
+    return /\/status\/\d+(?:$|[?#])/.test(href);
+  }) || null;
+}
+function tweetArticles() {
+  const byTestId = [...document.querySelectorAll('article[data-testid="tweet"]')];
+  if (byTestId.length) return byTestId;
+  return [...document.querySelectorAll("article")].filter(a => !a.parentElement?.closest("article") && !!articleStatusLink(a));
+}
 function nonTweetPrimaryText() {
   const root = document.querySelector('[data-testid="primaryColumn"]') || document.querySelector("main") || document.body;
   if (!root) return "";
@@ -16,6 +34,7 @@ function nonTweetPrimaryText() {
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     if (node.matches('article[data-testid="tweet"], script, style, noscript')) return;
+    if (node.tagName === "ARTICLE" && articleStatusLink(node)) return;
     for (const child of node.childNodes) walk(child);
   };
   walk(root);
@@ -61,7 +80,13 @@ function blockedPage() {
   return "";
 }
 function findArticle(id) {
-  return [...document.querySelectorAll('article[data-testid="tweet"]')].find(a => { const time=a.querySelector("time"); return time && [...a.querySelectorAll('a[href*="/status/"]')].some(x => x.contains(time) && new RegExp(`/status/${id}(?:$|[?#])`).test(x.getAttribute("href") || "")); });
+  const re = new RegExp(`/status/${id}(?:$|[?#])`);
+  return tweetArticles().find(a => {
+    const time = a.querySelector("time");
+    if (time) return [...a.querySelectorAll('a[href*="/status/"]')].some(x => x.contains(time) && re.test(x.getAttribute("href") || ""));
+    const link = articleStatusLink(a);
+    return !!(link && re.test(link.getAttribute("href") || ""));
+  });
 }
 function redirectedStatusId(originalId) {
   const m = location.pathname.match(/\/status\/(\d+)(?:$|[/?#])/);
@@ -77,7 +102,7 @@ function findTargetPost(id) {
   }
   return null;
 }
-async function waitForPostOrState(id, version, ms = 12000) {
+async function waitForPostOrState(id, version, ms = 15000) {
   const start = Date.now();
   const end = start + ms;
   let retried = false;
@@ -88,7 +113,7 @@ async function waitForPostOrState(id, version, ms = 12000) {
     if (loggedOutPage()) return { status: "loggedOut" };
     const target = findTargetPost(id);
     if (target) return { status: "found", ...target };
-    if (Date.now() - start >= 1000) {
+    if (Date.now() - start >= 2500) {
       if (transientErrorPage()) {
         const retry = !retried && retryButton();
         if (retry) {
@@ -101,7 +126,7 @@ async function waitForPostOrState(id, version, ms = 12000) {
       }
       const emptyReason = confirmedEmptyPostPage();
       if (emptyReason) {
-        await sleep(300);
+        await sleep(750);
         if (cancelled(version)) return { status: "cancelled" };
         const late = findTargetPost(id);
         if (late) return { status: "found", ...late };
@@ -129,38 +154,194 @@ async function waitForPostOrState(id, version, ms = 12000) {
   return { status: "transient" };
 }
 function stateButton(article, type) {
-  if (type === "like") return article.querySelector('button[data-testid="unlike"]') ? "on" : article.querySelector('button[data-testid="like"]') ? "off" : "unknown";
-  return article.querySelector('button[data-testid="unretweet"]') ? "on" : article.querySelector('button[data-testid="retweet"]') ? "off" : "unknown";
+  if (type === "like") {
+    if (button(article, "like", true)) return "on";
+    if (button(article, "like", false)) return "off";
+    return "unknown";
+  }
+  if (button(article, "repost", true)) return "on";
+  if (button(article, "repost", false)) return "off";
+  return "unknown";
 }
 function button(article, type, active) {
   const testId = type === "like" ? (active ? "unlike" : "like") : (active ? "unretweet" : "retweet");
-  return article.querySelector(`button[data-testid="${testId}"]`) || [...article.querySelectorAll("button")].find(b => visible(b) && new RegExp(active ? (type === "like" ? "unlike" : "undo repost|remove repost") : (type === "like" ? "like" : "repost|retweet"), "i").test((b.getAttribute("aria-label") || "") + " " + (b.getAttribute("data-testid") || "")));
+  const byTestId = article.querySelector(`button[data-testid="${testId}"]`);
+  if (byTestId) return byTestId;
+  const actionKey = type === "like" ? "like" : "retweet";
+  const actionWrap = article.querySelector(`[data-engagement-action="${actionKey}"]`);
+  const actionBtn = actionWrap && [...actionWrap.querySelectorAll("button, [role='button']")].find(b => visible(b) && b.closest("article") === article);
+  if (actionBtn) {
+    const pressed = actionBtn.getAttribute("aria-pressed");
+    if (pressed === "true") return active ? actionBtn : null;
+    if (pressed === "false") return active ? null : actionBtn;
+  }
+  const activeRe = type === "like" ? /\b(unlike|liked)\b/i : /undo repost|remove repost|\bunretweet\b|\breposted\b/i;
+  const inactiveRe = type === "like" ? /^like$|\blike\b/i : /^repost$|^retweet$|\brepost\b|\bretweet\b/i;
+  return [...article.querySelectorAll("button")].find(b => {
+    if (!visible(b) || b.closest("form")) return false;
+    const label = ((b.getAttribute("aria-label") || "") + " " + (b.getAttribute("data-testid") || "")).trim();
+    if (active) return activeRe.test(label);
+    return !activeRe.test(label) && inactiveRe.test(label);
+  });
 }
 function isOwner(article, username, id) {
   const u = username.toLowerCase();
   const time = article.querySelector("time");
-  return !!time && [...article.querySelectorAll('a[role="link"], a[href^="/"]')].some(a => {
-    const href = (a.getAttribute("href") || "").toLowerCase().split(/[?#]/)[0];
-    return a.contains(time) && (href === `/${u}` || href === `/${u}/status/${id}`);
-  });
+  if (time) {
+    return [...article.querySelectorAll('a[role="link"], a[href^="/"]')].some(a => {
+      const href = (a.getAttribute("href") || "").toLowerCase().split(/[?#]/)[0];
+      return a.contains(time) && (href === `/${u}` || href === `/${u}/status/${id}`);
+    });
+  }
+  const link = articleStatusLink(article);
+  if (!link) return false;
+  const href = (link.getAttribute("href") || "").toLowerCase().split(/[?#]/)[0];
+  return href === `/${u}/status/${id}`;
 }
 function challengeInDialog() {
   const s = blockedPage(); return s;
 }
-async function waitFor(test, ms = 7000) {
+async function waitFor(test, ms = 7000, interval = 250) {
   const end = Date.now() + ms;
-  while (Date.now() < end) { if (test()) return true; await sleep(250); }
+  while (Date.now() < end) { if (test()) return true; await sleep(interval); }
   return false;
 }
-function getMenuItem(re) { return [...document.querySelectorAll('[role="menuitem"]')].find(e => visible(e) && re.test(textOf(e))); }
+function menuItems(root = document) {
+  return [...root.querySelectorAll('[role="menuitem"], [data-slot="xds-menu-item"]')].filter(e =>
+    visible(e) && !e.closest('[data-closed]') && !e.hasAttribute("data-disabled") && e.getAttribute("aria-disabled") !== "true"
+  );
+}
+function findMenuRoot(trigger) {
+  if (trigger) {
+    const controlsId = trigger.getAttribute("aria-controls");
+    if (controlsId) {
+      const controlled = document.getElementById(controlsId);
+      if (controlled && visible(controlled)) return controlled;
+    }
+    if (trigger.id) {
+      const labelled = [...document.querySelectorAll('[role="menu"], [data-slot="xds-menu-content"]')]
+        .find(m => visible(m) && m.getAttribute("aria-labelledby") === trigger.id);
+      if (labelled) return labelled;
+    }
+  }
+  return [...document.querySelectorAll('[role="menu"][data-open], [data-slot="xds-menu-content"][data-open], [role="menu"], [data-slot="xds-menu-content"]')]
+    .find(m => visible(m)) || document;
+}
+function getMenuItem(re, trigger = null) {
+  const root = findMenuRoot(trigger);
+  return menuItems(root).find(e => re.test(textOf(e))) || (root !== document ? menuItems(document).find(e => re.test(textOf(e))) : undefined);
+}
+function findMoreButton(article) {
+  const legacy = [...article.querySelectorAll('button[aria-label="More"], [role="button"][aria-label="More"], [data-testid="caret"]')]
+    .find(el => visible(el));
+  if (legacy) return legacy;
+  const iconMatches = [
+    ...[...article.querySelectorAll("use")].filter(u => /#icon-more-dots-hor$/i.test(u.getAttribute("href") || u.getAttribute("xlink:href") || "")),
+    ...article.querySelectorAll('[data-icon="icon-more-dots-hor"]')
+  ];
+  const triggers = iconMatches
+    .map(icon => icon.closest('button, [role="button"], [data-slot="xds-menu-trigger"], [aria-haspopup="menu"]'))
+    .filter(el => el && visible(el) && el.closest("article") === article && !el.closest('[data-testid="quoteTweet"]'));
+  if (triggers.length) {
+    return triggers.find(el => !el.closest('[role="link"]')) || triggers[0];
+  }
+  return [...article.querySelectorAll('button[aria-haspopup="menu"], [role="button"][aria-haspopup="menu"], [data-slot="xds-menu-trigger"]')]
+    .find(el => visible(el) && el.closest("article") === article && !el.closest('[data-testid="quoteTweet"]') && /^more\b/i.test(el.getAttribute("aria-label") || ""));
+}
+function findDeleteMenuItem(trigger = null) {
+  const byExact = getMenuItem(/^delete$/i, trigger);
+  if (byExact) return byExact;
+  const byText = getMenuItem(/\bdelete\b/i, trigger);
+  if (byText) return byText;
+  const hasTrashIcon = item => !!item.querySelector('[data-icon="icon-trashcan"]') || [...item.querySelectorAll("use")].some(u => /#icon-trashcan$/i.test(u.getAttribute("href") || u.getAttribute("xlink:href") || ""));
+  const root = findMenuRoot(trigger);
+  return menuItems(root).find(hasTrashIcon) || (root !== document ? menuItems(document).find(hasTrashIcon) : undefined);
+}
+function findDeleteConfirmButton() {
+  const legacy = document.querySelector('button[data-testid="confirmationSheetConfirm"], [data-testid="confirmationSheetConfirm"]');
+  if (legacy && visible(legacy)) return legacy;
+  const dialogs = [...document.querySelectorAll('[role="alertdialog"], [role="dialog"], [data-slot="xds-modal-surface"]')].filter(d => visible(d));
+  for (const dialog of dialogs) {
+    if (dialog.querySelector('input[autocomplete="username"], input[type="password"], article')) continue;
+    const buttons = [...dialog.querySelectorAll('button, [role="button"]')].filter(b => visible(b) && !b.disabled && b.getAttribute("aria-disabled") !== "true");
+    if (!buttons.length || buttons.length > 4) continue;
+    if (/delete/i.test(textOf(dialog))) {
+      const byLabel = buttons.find(b => /^delete(?:\s+(?:post|tweet))?$/i.test(textOf(b)));
+      if (byLabel) return byLabel;
+    }
+    if (buttons.length >= 2 && buttons.length <= 3) {
+      const destructive = buttons.find(b => b.matches('[data-slot="xds-button"]') && /destructive/i.test(b.className || ""));
+      if (destructive) return destructive;
+    }
+  }
+  return null;
+}
+function pressControl(el) {
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  const x = rect.left + rect.width / 2;
+  const y = rect.top + rect.height / 2;
+  const pointerInit = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, button: 0, pointerId: 1, pointerType: "mouse", isPrimary: true };
+  const mouseInit = { bubbles: true, cancelable: true, composed: true, view: window, clientX: x, clientY: y, button: 0, detail: 1 };
+  if (typeof PointerEvent === "function") {
+    el.dispatchEvent(new PointerEvent("pointerover", { ...pointerInit, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent("mouseover", { ...mouseInit, buttons: 0 }));
+    el.dispatchEvent(new PointerEvent("pointermove", { ...pointerInit, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent("mousemove", { ...mouseInit, buttons: 0 }));
+    el.dispatchEvent(new PointerEvent("pointerdown", { ...pointerInit, buttons: 1 }));
+  } else {
+    el.dispatchEvent(new MouseEvent("mouseover", { ...mouseInit, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent("mousemove", { ...mouseInit, buttons: 0 }));
+  }
+  el.dispatchEvent(new MouseEvent("mousedown", { ...mouseInit, buttons: 1 }));
+  if (typeof PointerEvent === "function") el.dispatchEvent(new PointerEvent("pointerup", { ...pointerInit, buttons: 0 }));
+  el.dispatchEvent(new MouseEvent("mouseup", { ...mouseInit, buttons: 0 }));
+  el.dispatchEvent(new MouseEvent("click", { ...mouseInit, buttons: 0 }));
+}
+function menuOpenedFor(trigger) {
+  if (trigger?.getAttribute("aria-expanded") === "true" || trigger?.hasAttribute("data-popup-open")) return true;
+  if (menuItems(findMenuRoot(trigger)).length) return true;
+  return !![...document.querySelectorAll('[role="menu"][data-open], [data-slot="xds-menu-content"][data-open]')].find(m => visible(m));
+}
+async function openMenuTrigger(trigger, hasTarget, ms = 2000) {
+  trigger.click();
+  if (await waitFor(() => !!hasTarget() || menuOpenedFor(trigger), 600, 100)) {
+    if (hasTarget()) return true;
+    return await waitFor(() => !!hasTarget(), Math.max(400, ms - 600), 100);
+  }
+  if (!trigger.isConnected) return false;
+  pressControl(trigger);
+  return await waitFor(() => !!hasTarget(), ms, 100);
+}
+function dismissMenus() {
+  const target = document.activeElement && document.activeElement !== document.body ? document.activeElement : document.body;
+  target?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true, cancelable: true }));
+  document.body?.click();
+}
 function tweetDate(article) {
   const value = article.querySelector("time")?.getAttribute("datetime");
-  if (!value) return null;
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? null : date;
+  if (value) {
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? null : date;
+  }
+  const raw = textOf(articleStatusLink(article));
+  if (!raw) return null;
+  const rel = raw.match(/^(\d+)\s*([smhd])$/i);
+  if (rel) {
+    const n = Number(rel[1]);
+    const unit = { s: 1000, m: 60000, h: 3600000, d: 86400000 }[rel[2].toLowerCase()];
+    return unit ? new Date(Date.now() - n * unit) : null;
+  }
+  const parts = raw.split("·").map(s => s.trim()).filter(Boolean);
+  const datePart = parts.length > 1 ? parts[parts.length - 1] : parts[0];
+  const withYear = /\b\d{4}\b/.test(datePart) ? datePart : `${datePart}, ${new Date().getFullYear()}`;
+  const parsed = new Date(parts.length > 1 ? `${withYear} ${parts[0]}` : withYear);
+  if (!Number.isNaN(parsed.getTime())) return parsed;
+  const fallback = new Date(withYear);
+  return Number.isNaN(fallback.getTime()) ? null : fallback;
 }
 function protectedKeyword(article, rawKeywords, mode) {
-  const node = article.querySelector('[data-testid="tweetText"]');
+  const node = article.querySelector('[data-testid="tweetText"]') || [...article.querySelectorAll('[class*="letterforms-chirp"][dir="auto"]')].find(el => !el.closest("form"));
   if (!node) return "";
   const text = (node.innerText || "").toLowerCase();
   const keywords = Array.isArray(rawKeywords) ? rawKeywords : String(rawKeywords || "").split(/[\n,]/);
@@ -175,6 +356,7 @@ function protectedKeyword(article, rawKeywords, mode) {
 }
 function replyTargets(article) {
   for (const div of article.querySelectorAll("div")) {
+    if (div.closest("form")) continue;
     if (!(div.innerText || "").startsWith("Replying to")) continue;
     return [...new Set([...div.querySelectorAll('a[href^="/"]')].map(a => (a.getAttribute("href") || "").replace(/^\//, "").split("/")[0].toLowerCase()).filter(Boolean))];
   }
@@ -198,32 +380,45 @@ function passesDate(article, filters) {
   if (after && date <= after) return false;
   return true;
 }
-async function undoRepostControl(id, version) {
+async function undoRepostControl(id, version, allowProbe = false) {
   for (let attempt = 1; attempt <= 4; attempt++) {
     if (cancelled(version)) return { cancelled: true };
     let article = findArticle(id);
     if (!article || !article.isConnected) return { error: "The repost card disappeared before confirmation." };
     let state = stateButton(article, "repost");
-    if (state === "off") return { ok: true };
-    if (state !== "on") return { error: "The active repost state could not be verified." };
+    if (!allowProbe) {
+      if (state === "off") return { ok: true };
+      if (state !== "on") return { error: "The active repost state could not be verified." };
+    }
     article.scrollIntoView({ block: "center", behavior: "instant" }); await sleep(350);
     article = findArticle(id) || article;
-    const control = article.querySelector('button[data-testid="unretweet"]');
+    const control = button(article, "repost", true) || (allowProbe ? button(article, "repost", false) : null);
     if (!control || !visible(control)) { await sleep(300); continue; }
+    if (control.disabled || control.getAttribute("aria-disabled") === "true") return { disabled: true };
     control.scrollIntoView({ block: "center", behavior: "instant" }); await sleep(250);
     if (cancelled(version)) return { cancelled: true };
-    control.click(); await sleep(800);
+    let confirmUndo = null;
+    let confirmRepost = null;
+    const findRepostOption = () => {
+      confirmUndo = document.querySelector('div[role="menuitem"][data-testid="unretweetConfirm"]') || document.querySelector('[data-testid="unretweetConfirm"]') || getMenuItem(/undo repost|remove repost|unretweet/i, control);
+      confirmRepost = document.querySelector('div[role="menuitem"][data-testid="retweetConfirm"]') || document.querySelector('[data-testid="retweetConfirm"]') || getMenuItem(/^(repost|retweet)$/i, control);
+      return confirmUndo || confirmRepost;
+    };
+    await openMenuTrigger(control, findRepostOption, 2000);
     if (blockedPage()) return { challenge: true };
-    // Match the confirmation target used by the supplied CleanTwitter script.
-    const confirm = document.querySelector('div[role="menuitem"][data-testid="unretweetConfirm"]') || document.querySelector('[data-testid="unretweetConfirm"]') || getMenuItem(/undo repost|remove repost|unretweet/i);
-    if (!confirm) { document.body.click(); await sleep(500); continue; }
-    if (cancelled(version)) { document.body.click(); return { cancelled: true }; }
-    confirm.click();
+    if (confirmRepost && !confirmUndo) {
+      dismissMenus();
+      await sleep(300);
+      return { notReposted: true };
+    }
+    if (!confirmUndo) { dismissMenus(); await sleep(500); continue; }
+    if (cancelled(version)) { dismissMenus(); return { cancelled: true }; }
+    confirmUndo.click();
     if (await waitFor(() => stateButton(findArticle(id) || article, "repost") === "off", 8000)) return { ok: true };
     if (blockedPage()) return { challenge: true };
     return { error: "X did not visibly confirm the repost state changed after confirmation." };
   }
-  return { error: "Undo repost did not verify after four attempts." };
+  return allowProbe ? { notReposted: true } : { error: "Undo repost did not verify after four attempts." };
 }
 async function run(m) {
   const version = cancelVersion;
@@ -232,7 +427,7 @@ async function run(m) {
   const pageBlock = blockedPage();
   if (pageBlock) return { challenge: pageBlock === "challenge", rateLimited: pageBlock === "rate", message: `Stopped: X appears to show a ${pageBlock === "rate" ? "rate limit" : "security challenge"}.` };
   if (loggedOutPage()) return { challenge: true, message: "Stopped: X appears to be signed out. Sign in to your X account, then resume." };
-  const lookup = await waitForPostOrState(item.id, version, 12000);
+  const lookup = await waitForPostOrState(item.id, version, 15000);
   if (lookup.status === "cancelled") return { cancelled: true, message: `Paused or stopped while loading ${item.id}.` };
   if (lookup.status === "blocked") return { challenge: lookup.block === "challenge", rateLimited: lookup.block === "rate", message: `Stopped: X appears to show a ${lookup.block === "rate" ? "rate limit" : "security challenge"}.` };
   if (lookup.status === "loggedOut") return { challenge: true, message: "Stopped: X appears to be signed out. Sign in to your X account, then resume." };
@@ -243,13 +438,23 @@ async function run(m) {
   if (cancelled(version)) return { cancelled: true, message: `Paused or stopped while loading ${item.id}.` };
   article.scrollIntoView({ block: "center", behavior: "instant" }); await sleep(500);
   if (cancelled(version)) return { cancelled: true, message: `Paused or stopped while inspecting ${item.id}.` };
-  const own = isOwner(article, username, targetId);
-  const likeState = stateButton(article, "like"), repostState = stateButton(article, "repost");
   const checkUnlike = timeline ? !!timeline.unlikePosts : !!actions.unlike;
   const checkUndoRepost = timeline ? true : !!actions.undoRepost;
+  const archiveRepost = !timeline && item.archiveRepost === true;
+  await waitFor(() => {
+    const cur = findArticle(targetId) || article;
+    const likeReady = !checkUnlike || stateButton(cur, "like") !== "unknown";
+    const repostStateNow = stateButton(cur, "repost");
+    const repostReady = archiveRepost && checkUndoRepost
+      ? repostStateNow === "on"
+      : (!checkUndoRepost || repostStateNow !== "unknown");
+    return likeReady && repostReady;
+  }, archiveRepost && checkUndoRepost ? 3500 : 3000);
+  article = findArticle(targetId) || article;
+  const own = isOwner(article, username, targetId);
+  const likeState = stateButton(article, "like"), repostState = stateButton(article, "repost");
   if ((checkUnlike && likeState === "unknown") || (checkUndoRepost && repostState === "unknown")) return { skipped: 1, message: `Could not verify current controls for ${item.id}; skipped safely.` };
   const repostActive = repostState === "on";
-  const archiveRepost = !timeline && item.archiveRepost === true;
   let planned = [];
   if (timeline) {
     if (!passesDate(article, timeline)) return { skipped: 1, message: `Skipped ${item.id}: outside the selected date range or date unavailable.` };
@@ -268,7 +473,8 @@ async function run(m) {
     }
   } else {
     if (actions.unlike && likeState === "on") planned.push("unlike");
-    if (actions.undoRepost && repostActive) planned.push("undo repost");
+    const canProbeRepost = archiveRepost && !!actions.undoRepost && repostState !== "unknown";
+    if (actions.undoRepost && (repostActive || canProbeRepost)) planned.push("undo repost");
     // An RT entry in tweets.js is a repost candidate, even when X no longer
     // renders an active unretweet button. Do not turn that ambiguity into a
     // deletion of a post that happens to be owned by the account.
@@ -294,14 +500,18 @@ async function run(m) {
     changes.push("unliked"); await sleep(900);
   }
   if (cancelled(version)) return { ...countChanges(changes), cancelled: true, message: `Paused or stopped while processing ${item.id}.` };
-  if (repostActive && (timeline ? timeline.deleteReposts : actions.undoRepost)) {
-    const result = await undoRepostControl(targetId, version);
+  const tryUndoRepost = timeline ? (repostActive && timeline.deleteReposts) : (actions.undoRepost && (repostActive || archiveRepost));
+  if (tryUndoRepost) {
+    const result = await undoRepostControl(targetId, version, !timeline && archiveRepost);
     if (result.cancelled) return { ...countChanges(changes), cancelled: true, message: `Paused or stopped before confirming repost removal of ${item.id}.` };
     if (result.challenge) return { ...countChanges(changes), challenge: true, message: `X displayed a challenge while removing repost ${item.id}.` };
-    if (!result.ok) return { ...countChanges(changes), errors: 1, message: `${result.error} Item ${item.id} was not advanced.` };
-    changes.push("repostUndone");
-    if (timeline) return { ...countChanges(changes), message: `Verified repost removal for ${item.id}.` };
-    await sleep(700);
+    if (result.disabled) return { ...countChanges(changes), skipped: 1, message: `Skipped repost ${item.id}: Undo repost button is disabled on X.` };
+    if (!result.notReposted) {
+      if (!result.ok) return { ...countChanges(changes), errors: 1, message: `${result.error} Item ${item.id} was not advanced.` };
+      changes.push("repostUndone");
+      if (timeline) return { ...countChanges(changes), message: `Verified repost removal for ${item.id}.` };
+      await sleep(700);
+    }
   }
   if (cancelled(version)) return { ...countChanges(changes), cancelled: true, message: `Paused or stopped while processing ${item.id}.` };
   const shouldDelete = timeline
@@ -322,23 +532,38 @@ async function run(m) {
       };
     }
     let deleted = false;
+    let lastStep = "find More button";
     for (let attempt = 1; attempt <= 4 && !deleted; attempt++) {
       if (cancelled(version)) return { ...countChanges(changes), cancelled: true, message: `Paused or stopped before deleting ${item.id}.` };
-      const caret = article.querySelector('button[aria-label="More"], [data-testid="caret"]');
-      if (!caret || !visible(caret)) { await sleep(300); continue; }
-      caret.click(); await sleep(800);
-      const del = getMenuItem(/delete/i);
-      if (!del) { document.body.click(); await sleep(500); continue; }
-      del.click(); await sleep(800);
-      const confirm = document.querySelector('button[data-testid="confirmationSheetConfirm"]');
-      if (!confirm || !visible(confirm)) { document.body.click(); await sleep(500); continue; }
-      if (cancelled(version)) { document.body.click(); return { ...countChanges(changes), cancelled: true, message: `Paused or stopped before confirming deletion of ${item.id}.` }; }
+      article = findArticle(targetId) || article;
+      if (!article || !article.isConnected) { lastStep = "find post card"; await sleep(300); continue; }
+      const caret = findMoreButton(article);
+      if (!caret) { lastStep = "find More button"; await sleep(300); continue; }
+      caret.scrollIntoView({ block: "center", behavior: "instant" });
+      await sleep(150);
+      if (cancelled(version)) return { ...countChanges(changes), cancelled: true, message: `Paused or stopped before opening menu for ${item.id}.` };
+      let del = null;
+      await openMenuTrigger(caret, () => (del = findDeleteMenuItem(caret)), 2000);
+      if (!del) { lastStep = menuOpenedFor(caret) ? "find Delete menu item" : "open More menu"; dismissMenus(); await sleep(500); continue; }
+      if (cancelled(version)) { dismissMenus(); return { ...countChanges(changes), cancelled: true, message: `Paused or stopped before selecting delete for ${item.id}.` }; }
+      del.scrollIntoView({ block: "nearest", behavior: "instant" });
+      del.focus?.({ preventScroll: true });
+      pressControl(del);
+      let confirm = null;
+      if (!await waitFor(() => !!(confirm = findDeleteConfirmButton()), 800, 100) && del.isConnected && visible(del)) {
+        del.focus?.({ preventScroll: true });
+        del.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true }));
+        del.click();
+      }
+      if (!confirm) await waitFor(() => !!(confirm = findDeleteConfirmButton()), 2000, 100);
+      if (!confirm) { lastStep = "find Delete confirmation button"; dismissMenus(); await sleep(500); continue; }
+      if (cancelled(version)) { dismissMenus(); return { ...countChanges(changes), cancelled: true, message: `Paused or stopped before confirming deletion of ${item.id}.` }; }
       confirm.click();
       if (await waitFor(() => !findArticle(targetId) || /Post deleted|Your post was deleted/i.test(document.body.innerText), 10000)) { deleted = true; changes.push("deleted"); }
       else if (blockedPage()) return { ...countChanges(changes), challenge: true, message: `X displayed a challenge while deleting ${item.id}.` };
       else return { ...countChanges(changes), errors: 1, message: `X did not visibly confirm deletion for ${item.id}; no further deletion attempt was made.` };
     }
-    if (!deleted) return { ...countChanges(changes), errors: 1, message: `Delete did not verify after four attempts for ${item.id}.` };
+    if (!deleted) return { ...countChanges(changes), errors: 1, message: `Delete did not verify after four attempts for ${item.id} (last step: ${lastStep}).` };
   }
   const verified = timeline ? undefined : (
     changes.includes("deleted")
@@ -352,9 +577,7 @@ async function run(m) {
   return { ...countChanges(changes), skipped: changes.length ? 0 : 1, verified, message: `${changes.length ? `Verified ${changes.join(", ")}` : "No changes needed"} for ${item.id}${own ? " (account ownership verified)" : ""}.` };
 }
 function loadedArticleId(article) {
-  const time = article.querySelector("time");
-  if (!time) return "";
-  const link = [...article.querySelectorAll('a[href*="/status/"]')].find(a => a.contains(time));
+  const link = articleStatusLink(article);
   const match = (link?.getAttribute("href") || "").match(/\/status\/(\d+)/);
   return match ? match[1] : "";
 }
@@ -365,7 +588,7 @@ async function cleanLoaded(m) {
   let emptyPasses = 0;
   const maxEmptyPasses = 30;
   while (!cancelled(version) && emptyPasses < maxEmptyPasses) {
-    const articles = [...document.querySelectorAll('article[data-testid="tweet"]')];
+    const articles = tweetArticles();
     for (const article of articles) { const id = loadedArticleId(article); if (id) discovered.add(id); }
     chrome.runtime.sendMessage({ type: "LOADED_TOTAL", total: discovered.size, runToken: m.runToken });
     const candidates = articles.map(article => ({ article, id: loadedArticleId(article), rect: article.getBoundingClientRect() }))
