@@ -418,9 +418,21 @@ async function undoRepostControl(id, version, allowProbe = false) {
     }
     if (!confirmUndo) { dismissMenus(); await sleep(500); continue; }
     if (cancelled(version)) { dismissMenus(); return { cancelled: true }; }
-    confirmUndo.click();
-    if (await waitFor(() => stateButton(findArticle(id) || article, "repost") === "off", 8000)) return { ok: true };
-    if (blockedPage()) return { challenge: true };
+    confirmUndo.scrollIntoView({ block: "nearest", behavior: "instant" });
+    confirmUndo.focus?.({ preventScroll: true });
+    pressControl(confirmUndo);
+    const isUnreposted = () => stateButton(findArticle(id) || article, "repost") === "off";
+    if (!await waitFor(() => isUnreposted() || !!blockedPage(), 800, 100) && confirmUndo.isConnected && visible(confirmUndo)) {
+      confirmUndo.focus?.({ preventScroll: true });
+      confirmUndo.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true }));
+      confirmUndo.click();
+    }
+    if (isUnreposted() || await waitFor(() => isUnreposted() || !!blockedPage(), 7200, 200)) {
+      const block = !isUnreposted() && blockedPage();
+      if (block) return block === "rate" ? { rateLimited: true, retryAfterMs: lastRateLimitRetryMs } : { challenge: true };
+      return { ok: true };
+    }
+    if (blockedPage()) return blockedPage() === "rate" ? { rateLimited: true, retryAfterMs: lastRateLimitRetryMs } : { challenge: true };
     return { error: "X did not visibly confirm the repost state changed after confirmation." };
   }
   return allowProbe ? { notReposted: true } : { error: "Undo repost did not verify after four attempts." };
