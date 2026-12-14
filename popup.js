@@ -21,6 +21,7 @@ function archivePrefsFromForm() {
     unlike: $("archiveUnlike").checked,
     undoRepost: $("archiveUndo").checked,
     deleteOwn: $("archiveDelete").checked,
+    cleanAllOnPage: $("archiveCleanAllOnPage").checked,
     reuseSameTab: $("reuseTab").checked,
     ...range("archiveMin", "archiveMax")
   };
@@ -49,6 +50,7 @@ function hydrate(s) {
   $("archiveUnlike").checked = a.unlike !== false;
   $("archiveUndo").checked = a.undoRepost !== false;
   $("archiveDelete").checked = a.deleteOwn !== false;
+  $("archiveCleanAllOnPage").checked = !!a.cleanAllOnPage;
   $("reuseTab").checked = a.reuseSameTab !== false;
   $("newTab").checked = a.reuseSameTab === false;
   $("archiveMin").value = String(a.minDelay || 30);
@@ -79,12 +81,14 @@ function render(s) {
   const rememberedRunCount = !loaded && c.remembered ? ` · ${c.remembered.toLocaleString()} skipped (remembered)` : "";
   $("counts").textContent = `${c.unliked || 0} unliked · ${c.repostsUndone || 0} reposts undone · ${c.deleted || 0} deleted · ${c.skipped || 0} skipped${rememberedRunCount} · ${c.errors || 0} errors`;
   $("logs").innerHTML = (s.logs || []).slice(-100).reverse().map(x => `<li><time>${escapeHtml(x.at)}</time> — ${escapeHtml(x.message)}</li>`).join("");
+  const waitSecs = s.waitingUntil ? Math.max(0, Math.ceil((s.waitingUntil - Date.now()) / 1000)) : 0;
+  const waitLabel = waitSecs >= 120 ? `about ${Math.ceil(waitSecs / 60)} minutes` : `about ${waitSecs} seconds`;
   $("notice").textContent = s.status === "halted"
     ? "Stopped for review. Check the X tab before resuming."
     : s.status === "error"
       ? "The run stopped after an extension error. Check the activity log."
       : s.status === "running" && s.waitingUntil
-        ? `Next post after about ${Math.max(0, Math.ceil((s.waitingUntil - Date.now()) / 1000))} seconds.`
+        ? `Next post after ${waitLabel}.`
         : "";
 
   const archiveTotal = s.queueLength ?? s.queue?.length ?? 0;
@@ -121,9 +125,12 @@ function render(s) {
     || (s.status === "stopped" && s.mode === "archive" && current < total)
     || (s.mode === "loaded" && !!s.pausedArchive && ["complete", "stopped"].includes(s.status));
   const canStop = running || s.status === "paused" || s.status === "halted";
+  const repostCount = s.queueCounts?.archiveRepost || 0;
   $("pause").disabled = !running;
   $("resume").disabled = !canResume;
   $("stop").disabled = !canStop;
+  $("skipReposts").disabled = running || repostCount === 0;
+  $("skipReposts").textContent = repostCount > 0 ? `Skip reposts (${repostCount.toLocaleString()})` : "Skip reposts";
   $("clearQueue").disabled = running || archiveTotal === 0;
   $("clearHistory").disabled = running || (uname ? remUser === 0 : remAll === 0);
 }
@@ -158,7 +165,7 @@ function persistPrefs() {
 }
 
 for (const id of [
-  "dryRun", "includeArchiveReposts", "archiveUnlike", "archiveUndo", "archiveDelete",
+  "dryRun", "includeArchiveReposts", "archiveUnlike", "archiveUndo", "archiveDelete", "archiveCleanAllOnPage",
   "reuseTab", "newTab", "archiveMin", "archiveMax", "unlikePosts", "deleteTweets",
   "deleteReposts", "protectReposts", "deleteBefore", "deleteAfter",
   "protectedKeywords", "keywordMatchType", "replyMode", "timelineMin", "timelineMax"
@@ -274,8 +281,25 @@ $("startTimeline").onclick = async () => {
 };
 
 $("pause").onclick = () => send("PAUSE");
-$("resume").onclick = () => send("RESUME");
+$("resume").onclick = async () => {
+  clearTimeout(saveTimer);
+  const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+  const result = await send("RESUME", {
+    username: $("username").value.trim().replace(/^@/, ""),
+    dryRun: $("dryRun").checked,
+    reuseTabId: tabs[0]?.id,
+    archivePrefs: archivePrefsFromForm(),
+    timelinePrefs: timelinePrefsFromForm()
+  });
+  if (result && !result.ok) $("notice").textContent = result.error;
+};
 $("stop").onclick = () => send("STOP");
+$("skipReposts").onclick = async () => {
+  clearTimeout(saveTimer);
+  hasFreshImportNote = false;
+  const result = await send("SKIP_REPOSTS");
+  if (result && !result.ok) $("notice").textContent = result.error;
+};
 $("clearLogs").onclick = () => send("CLEAR_LOGS");
 
 chrome.runtime.onMessage.addListener(m => { if (m.type === "STATE") render(m.state); });

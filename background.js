@@ -19,7 +19,7 @@ const DEFAULTS = {
   configVersion: 6,
   minDelay: 30,
   maxDelay: 90,
-  archivePrefs: { includeArchiveReposts: true, unlike: true, undoRepost: true, deleteOwn: true, reuseSameTab: true, minDelay: 30, maxDelay: 90 },
+  archivePrefs: { includeArchiveReposts: true, unlike: true, undoRepost: true, deleteOwn: true, cleanAllOnPage: false, reuseSameTab: true, minDelay: 30, maxDelay: 90 },
   timelinePrefs: { unlikePosts: false, deleteTweets: true, deleteReposts: true, deleteBefore: "", deleteAfter: "", protectedKeywords: "", keywordMatchType: "partial", replyMode: "all", protectReposts: false, minDelay: 30, maxDelay: 90 },
   tabId: null,
   runToken: 0,
@@ -27,6 +27,7 @@ const DEFAULTS = {
   pageReady: false,
   waitingUntil: null,
   consecutiveTransient: 0,
+  consecutiveRateLimits: 0,
   mode: "archive",
   reuseSameTab: true,
   pausedArchive: null,
@@ -131,11 +132,13 @@ function publicState(s, h) {
   const needed = neededMaskForActions(activeActions);
   let tweetCount = 0;
   let likeCount = 0;
+  let archiveRepostCount = 0;
   let rememberedInQueue = 0;
   for (let i = 0; i < queue.length; i++) {
     const item = queue[i];
     if (item.kind === "like") likeCount++;
     else tweetCount++;
+    if (item.archiveRepost) archiveRepostCount++;
     if (isMaskSatisfied(Number(userMap[item.id] || 0), needed)) rememberedInQueue++;
   }
   let rememberedAllTotal = 0;
@@ -146,7 +149,7 @@ function publicState(s, h) {
   return {
     ...rest,
     queueLength: queue.length,
-    queueCounts: { tweet: tweetCount, like: likeCount },
+    queueCounts: { tweet: tweetCount, like: likeCount, archiveRepost: archiveRepostCount },
     rememberedInQueue,
     rememberedUserTotal: Object.keys(userMap).length,
     rememberedAllTotal
@@ -182,6 +185,53 @@ async function getState() {
     state.configVersion = 6; await chrome.storage.local.set({ [KEY]: state });
   }
   return state;
+}
+
+function syncActiveRunSettings(s) {
+  if (s.mode === "loaded") {
+    s.actions = {
+      unlike: !!s.timelinePrefs?.unlikePosts,
+      undoRepost: !!s.timelinePrefs?.deleteReposts,
+      deleteOwn: !!s.timelinePrefs?.deleteTweets
+    };
+    s.minDelay = Math.max(1, Number(s.timelinePrefs?.minDelay) || 30);
+    s.maxDelay = Math.max(s.minDelay, Number(s.timelinePrefs?.maxDelay) || 90);
+  } else {
+    s.actions = {
+      unlike: s.archivePrefs?.unlike !== false,
+      undoRepost: s.archivePrefs?.undoRepost !== false,
+      deleteOwn: s.archivePrefs?.deleteOwn !== false
+    };
+    s.reuseSameTab = s.archivePrefs?.reuseSameTab !== false;
+    s.minDelay = Math.max(1, Number(s.archivePrefs?.minDelay) || 30);
+    s.maxDelay = Math.max(s.minDelay, Number(s.archivePrefs?.maxDelay) || 90);
+  }
+}
+
+function rateLimitWaitMs(s, result) {
+  const retryAfter = Number(result?.retryAfterMs) || 0;
+  if (retryAfter > 0) return Math.min(900000, Math.max(60000, retryAfter));
+  const step = Math.min(2, Math.max(0, (s.consecutiveRateLimits || 1) - 1));
+  return Math.min(900000, 300000 * Math.pow(2, step));
+}
+
+async function applyExtraResults(s, h, extraResults) {
+  if (!Array.isArray(extraResults) || !extraResults.length) return;
+  for (const entry of extraResults) {
+    const extra = entry?.result;
+    if (!extra) continue;
+    if (extra.message) addLog(s, `[Page] ${extra.message}`);
+    if (!s.dryRun && entry.id) {
+      const addMask = maskFromArchiveResult(extra);
+      if (addMask) await recordItemMask(s.username, entry.id, addMask);
+    }
+    for (const k of ["unliked", "repostUndone", "deleted", "errors"]) {
+      if (extra[k]) s.counts[k === "repostUndone" ? "repostsUndone" : k] += extra[k];
+    }
+    if (extra.unliked || extra.repostUndone || extra.deleted) {
+      s.counts.acted = (s.counts.acted || 0) + 1;
+    }
+  }
 }
 
 async function save(s) { await chrome.storage.local.set({ [KEY]: s }); }
@@ -288,9 +338,58 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
       if (typeof m.dryRun === "boolean") s.dryRun = m.dryRun;
       s.archivePrefs = { ...s.archivePrefs, ...(m.archivePrefs || {}) };
       s.timelinePrefs = { ...s.timelinePrefs, ...(m.timelinePrefs || {}) };
+      if (s.status !== "running") {
+        syncActiveRunSettings(s);
+        if (s.pausedArchive) {
+          s.pausedArchive = {
+            ...s.pausedArchive,
+            username: s.username,
+            dryRun: s.dryRun,
+            minDelay: Math.max(1, Number(s.archivePrefs.minDelay) || 30),
+            maxDelay: Math.max(Math.max(1, Number(s.archivePrefs.minDelay) || 30), Number(s.archivePrefs.maxDelay) || 90),
+            actions: {
+              unlike: s.archivePrefs.unlike !== false,
+              undoRepost: s.archivePrefs.undoRepost !== false,
+              deleteOwn: s.archivePrefs.deleteOwn !== false
+            },
+            reuseSameTab: s.archivePrefs.reuseSameTab !== false
+          };
+        }
+      }
       await save(s);
       const view = publicState(s, h);
       reply({ ok: true, state: view });
+      await broadcast(s, h);
+      return;
+    }
+    if (m.type === "SKIP_REPOSTS") {
+      if (s.status === "running") { reply({ ok: false, error: "Pause or stop the current run before skipping reposts." }); return; }
+      const queue = s.queue || [];
+      let removedTotal = 0;
+      let removedBeforeIndex = 0;
+      const filtered = [];
+      for (let i = 0; i < queue.length; i++) {
+        if (queue[i]?.archiveRepost) {
+          removedTotal++;
+          if (i < s.index) removedBeforeIndex++;
+        } else {
+          filtered.push(queue[i]);
+        }
+      }
+      if (!removedTotal) { reply({ ok: false, error: "No archive repost entries are in the current queue." }); return; }
+      s.queue = filtered;
+      s.index = Math.max(0, Math.min(filtered.length, s.index - removedBeforeIndex));
+      s.archivePrefs = { ...s.archivePrefs, includeArchiveReposts: false };
+      if (s.mode === "archive" && s.index >= filtered.length && s.status !== "idle") {
+        s.status = filtered.length === 0 ? "idle" : "complete";
+        s.waitingUntil = null;
+        s.pageReady = false;
+        s.processing = false;
+        await chrome.alarms.clear("nextItem");
+      }
+      addLog(s, `Skipped ${removedTotal.toLocaleString()} archive repost entr${removedTotal === 1 ? "y" : "ies"} from the queue (${filtered.length.toLocaleString()} remaining).`);
+      await save(s);
+      reply({ ok: true, removed: removedTotal, remaining: filtered.length });
       await broadcast(s, h);
       return;
     }
@@ -415,7 +514,17 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
       const result = m.result || {};
       addLog(s, result.message || `Processed loaded post ${m.itemId}.`);
       for (const k of ["deleted", "unliked", "repostUndone", "skipped", "errors"]) if (result[k]) s.loadedStats[k === "repostUndone" ? "repostsUndone" : k] += result[k];
-      if (result.challenge || result.rateLimited || result.errors) { if (s.status === "running") s.status = "halted"; await save(s); await broadcast(s, h); reply({ ok: true }); return; }
+      if (result.challenge) { if (s.status === "running") s.status = "halted"; await save(s); await broadcast(s, h); reply({ ok: true }); return; }
+      if (result.rateLimited) {
+        s.consecutiveRateLimits = (s.consecutiveRateLimits || 0) + 1;
+        const waitMs = rateLimitWaitMs(s, result);
+        s.waitingUntil = Date.now() + waitMs;
+        addLog(s, `Rate limit (429) detected. Auto-waiting about ${Math.ceil(waitMs / 60000)} minutes before resuming.`);
+        await chrome.alarms.clear("nextLoadedRetry");
+        await chrome.alarms.create("nextLoadedRetry", { when: s.waitingUntil });
+        await save(s); await broadcast(s, h); reply({ ok: true }); return;
+      }
+      if (!result.cancelled) s.consecutiveRateLimits = 0;
       if (!s.dryRun && m.itemId) {
         const addMask = maskFromLoadedResult(result);
         if (addMask) await recordItemMask(s.username, m.itemId, addMask);
@@ -435,6 +544,7 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
         s.processing = false;
         s.status = "paused";
         await chrome.alarms.clear("nextItem");
+        await chrome.alarms.clear("nextLoadedRetry");
         addLog(s, "Paused.");
         await save(s);
       }
@@ -443,14 +553,37 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
       return;
     }
     if (m.type === "RESUME") {
+      if (typeof m.username === "string") s.username = m.username.trim().replace(/^@/, "");
+      if (typeof m.dryRun === "boolean") s.dryRun = m.dryRun;
+      if (m.archivePrefs) s.archivePrefs = { ...s.archivePrefs, ...m.archivePrefs };
+      if (m.timelinePrefs) s.timelinePrefs = { ...s.timelinePrefs, ...m.timelinePrefs };
       if (s.mode === "loaded" && s.pausedArchive && ["complete", "stopped"].includes(s.status)) {
         const p = s.pausedArchive;
-        s.mode = "archive"; s.tabId = p.tabId; s.username = p.username; s.dryRun = p.dryRun; s.minDelay = p.minDelay; s.maxDelay = p.maxDelay; s.actions = p.actions; s.reuseSameTab = p.reuseSameTab; s.waitingUntil = null; s.pageReady = false; s.processing = false; s.pausedArchive = null; s.status = "paused"; s.runToken++;
+        s.mode = "archive"; s.tabId = p.tabId; s.username = m.username ? s.username : p.username; s.dryRun = typeof m.dryRun === "boolean" ? s.dryRun : p.dryRun; s.minDelay = p.minDelay; s.maxDelay = p.maxDelay; s.actions = p.actions; s.reuseSameTab = p.reuseSameTab; s.waitingUntil = null; s.pageReady = false; s.processing = false; s.pausedArchive = null; s.status = "paused"; s.runToken++;
         await save(s);
       }
       const canResumeArchive = s.mode === "archive" && (s.status === "paused" || s.status === "halted" || (s.status === "stopped" && s.index < s.queue.length));
       const canResumeLoaded = s.mode === "loaded" && (s.status === "paused" || s.status === "halted");
       if (canResumeArchive || canResumeLoaded) {
+        if (!/^\w{1,15}$/.test(s.username || "")) { reply({ ok: false, error: "Enter your X username without @." }); return; }
+        syncActiveRunSettings(s);
+        if (s.mode === "archive" && !s.dryRun && !s.actions.unlike && !s.actions.undoRepost && !s.actions.deleteOwn) {
+          reply({ ok: false, error: "Enable at least one action before resuming live cleanup." });
+          return;
+        }
+        if (s.mode === "archive" && s.reuseSameTab) {
+          const existingTab = s.tabId ? await chrome.tabs.get(s.tabId).catch(() => null) : null;
+          if (!existingTab || !/^https:\/\/(www\.)?(x|twitter)\.com\//i.test(existingTab.url || "")) {
+            const candidate = m.reuseTabId ? await chrome.tabs.get(m.reuseTabId).catch(() => null) : null;
+            if (!candidate || !/^https:\/\/(www\.)?(x|twitter)\.com\//i.test(candidate.url || "")) {
+              reply({ ok: false, error: "For same-tab mode, open X in the tab you want to use, then resume." });
+              return;
+            }
+            s.tabId = candidate.id;
+          }
+        } else if (s.mode === "archive" && !s.reuseSameTab && m.archivePrefs && s.pausedArchive?.reuseSameTab) {
+          s.tabId = null;
+        }
         const wasInterrupted = s.status === "halted" || s.status === "stopped";
         if (s.mode === "archive") {
           s.pausedArchive = null;
@@ -462,9 +595,12 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
             await save(s); reply({ ok: true }); await broadcast(s, h); return;
           }
         }
+        if (s.waitingUntil && s.waitingUntil > Date.now()) {
+          s.waitingUntil = Math.min(s.waitingUntil, Date.now() + s.maxDelay * 1000);
+        }
         s.status = "running";
         s.consecutiveTransient = 0;
-        addLog(s, "Resumed.");
+        addLog(s, `Resumed (${s.dryRun ? "dry run" : "live mode"}).`);
         if (wasInterrupted) { s.pageReady = false; s.processing = false; s.waitingUntil = null; }
         if (s.mode === "loaded") s.runToken++;
         await save(s);
@@ -498,6 +634,7 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
       s.waitingUntil = null;
       s.pageReady = false;
       await chrome.alarms.clear("nextItem");
+      await chrome.alarms.clear("nextLoadedRetry");
       addLog(s, s.mode === "archive"
         ? `Stopped by user; queue position (${Math.min(s.index, s.queue.length).toLocaleString()} / ${s.queue.length.toLocaleString()}) saved.`
         : "Stopped by user.");
@@ -521,20 +658,24 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
       s.processing = false;
       const result = m.result || {};
       addLog(s, result.message || "Item processed.");
-      if (result.errors) {
-        s.counts.errors += result.errors;
+      await applyExtraResults(s, h, result.extraResults);
+      if (result.challenge) {
         s.status = "halted";
-        addLog(s, "Stopped for review because the page action could not be verified safely. The current queue position is retained.");
+        addLog(s, "Stopped because X displayed a sign-in or security challenge. Resolve it manually in X, then review and resume.");
         await save(s); reply({ ok: true }); await broadcast(s, h); return;
       }
-      if (result.challenge || result.rateLimited) {
-        s.status = "halted";
-        addLog(s, "Stopped because X displayed a rate limit, sign-in, or security challenge. Resolve it manually in X, then review and resume.");
-        await save(s); reply({ ok: true }); await broadcast(s, h); return;
+      if (result.rateLimited) {
+        s.consecutiveRateLimits = (s.consecutiveRateLimits || 0) + 1;
+        const waitMs = rateLimitWaitMs(s, result);
+        s.waitingUntil = Date.now() + waitMs;
+        s.pageReady = false;
+        addLog(s, `Rate limit (429) detected. Auto-waiting about ${Math.ceil(waitMs / 60000)} minutes before retrying post ${m.itemId}.`);
+        await save(s); reply({ ok: true }); await scheduleArchiveWait(s, waitMs, h); return;
       }
       if (result.cancelled) {
         await save(s); reply({ ok: true }); await broadcast(s, h); return;
       }
+      s.consecutiveRateLimits = 0;
       let didAct = false;
       if (result.transient) {
         s.consecutiveTransient = (s.consecutiveTransient || 0) + 1;
@@ -608,7 +749,7 @@ async function processPage(s, h) {
   await save(s);
   try {
     const tab = await chrome.tabs.get(s.tabId);
-    await chrome.tabs.sendMessage(tab.id, { type: "PROCESS", item: s.queue[s.index], username: s.username, dryRun: s.dryRun, actions: s.actions, runToken: token });
+    await chrome.tabs.sendMessage(tab.id, { type: "PROCESS", item: s.queue[s.index], username: s.username, dryRun: s.dryRun, actions: s.actions, cleanAllOnPage: !!s.archivePrefs?.cleanAllOnPage, runToken: token });
   } catch {
     s.processing = false;
     s.status = "halted";
@@ -652,15 +793,28 @@ chrome.tabs.onUpdated.addListener((id, info, tab) => {
 });
 
 chrome.alarms.onAlarm.addListener(a => {
-  if (a.name !== "nextItem") return;
+  if (a.name !== "nextItem" && a.name !== "nextLoadedRetry") return;
   serialized(async () => {
     const s = await getState();
     const h = await getHistory();
-    if (s.status === "running" && s.mode === "archive" && s.waitingUntil) {
+    if (a.name === "nextItem" && s.status === "running" && s.mode === "archive" && s.waitingUntil) {
       s.waitingUntil = null;
       s.pageReady = false;
       await save(s);
       await openCurrent(s, h);
+    } else if (a.name === "nextLoadedRetry" && s.status === "running" && s.mode === "loaded" && s.waitingUntil) {
+      s.waitingUntil = null;
+      await save(s);
+      const tab = await chrome.tabs.get(s.tabId).catch(() => null);
+      if (!tab) { s.status = "halted"; addLog(s, "The X tab is no longer available."); await save(s); await broadcast(s, h); return; }
+      s.runToken++;
+      await save(s);
+      await chrome.tabs.sendMessage(tab.id, { type: "CLEAN_LOADED", username: s.username, dryRun: s.dryRun, actions: s.actions, minDelay: s.minDelay, maxDelay: s.maxDelay, seen: s.loadedSeen, discovered: s.loadedDiscovered, timelinePrefs: s.timelinePrefs, runToken: s.runToken }).catch(async () => {
+        s.status = "halted";
+        addLog(s, "Could not reach the X page after rate-limit cooldown. Reload the page, then resume.");
+        await save(s);
+      });
+      await broadcast(s, h);
     }
   });
 });

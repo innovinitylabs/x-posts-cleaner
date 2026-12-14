@@ -7,5 +7,8 @@
   "host_permissions": ["https://x.com/*", "https://twitter.com/*"],
   "action": {"default_title": "X Archive Cleaner", "default_popup": "popup.html"},
   "background": {"service_worker": "background.js"},
-  "content_scripts": [{"matches": ["https://x.com/*", "https://twitter.com/*"], "js": ["content.js"], "run_at": "document_idle"}]
+  "content_scripts": [
+    {"matches": ["https://x.com/*", "https://twitter.com/*"], "js": ["net-monitor.js"], "run_at": "document_start", "world": "MAIN"},
+    {"matches": ["https://x.com/*", "https://twitter.com/*"], "js": ["content.js"], "run_at": "document_idle"}
+  ]
 }

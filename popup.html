@@ -28,6 +28,7 @@
       <label><input id="archiveUnlike" type="checkbox" checked> Unlike posts currently liked</label>
       <label><input id="archiveUndo" type="checkbox" checked> Undo reposts currently active</label>
       <label><input id="archiveDelete" type="checkbox" checked> Delete only posts owned by this account</label>
+      <label><input id="archiveCleanAllOnPage" type="checkbox"> Also clean my other visible posts on each opened page</label>
     </div>
     <div class="tabmode"><strong>Archive navigation</strong><label><input type="radio" name="tabMode" id="reuseTab" checked> Reuse the current X tab</label><label><input type="radio" name="tabMode" id="newTab"> Use a dedicated X tab</label></div>
     <div class="row delay"><label>Minimum wait (seconds)<input id="archiveMin" type="number" min="1" max="7200" value="30"></label><label>Maximum wait (seconds)<input id="archiveMax" type="number" min="1" max="7200" value="90"></label></div>
@@ -54,7 +55,7 @@
   <section class="card">
     <div class="progressline"><h2>Progress</h2><span id="counter">0 / 0</span></div>
     <progress id="progress" value="0" max="1"></progress><p id="counts" class="hint">No items processed</p>
-    <div class="buttons"><button id="pause">Pause</button><button id="resume">Resume</button><button id="stop" class="danger">Stop</button></div>
+    <div class="buttons"><button id="pause">Pause</button><button id="resume">Resume</button><button id="stop" class="danger">Stop</button><button type="button" id="skipReposts">Skip reposts</button></div>
     <p id="notice" class="notice" role="status"></p>
   </section>
   <section class="card logs"><div class="progressline"><h2>Activity</h2><button id="clearLogs" class="small">Clear log</button></div><ol id="logs"></ol></section>

@@ -1,21 +1,35 @@
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 let cancelVersion = 0;
 let waitTimer = null;
+let lastRateLimitAt = 0;
+let lastRateLimitRetryMs = 0;
+window.addEventListener("xac:rate-limit", e => {
+  lastRateLimitAt = Date.now();
+  lastRateLimitRetryMs = Math.max(0, Number(e?.detail?.retryAfterMs) || 0);
+});
+function recentRateLimit(withinMs = 20000) {
+  return lastRateLimitAt > 0 && (Date.now() - lastRateLimitAt) <= withinMs;
+}
 function cancelled(version) { return version !== cancelVersion; }
 const visible = el => !!(el && (el.offsetWidth || el.offsetHeight || el.getClientRects().length));
 const textOf = el => (el?.innerText || el?.textContent || el?.getAttribute?.("aria-label") || "").trim();
-function articleStatusLink(article) {
-  if (!article) return null;
+function articleStatusLinks(article) {
+  if (!article) return [];
   const time = article.querySelector("time");
   if (time) {
-    const byTime = [...article.querySelectorAll('a[href*="/status/"]')].find(a => a.contains(time));
-    if (byTime) return byTime;
+    const byTime = [...article.querySelectorAll('a[href*="/status/"]')].filter(a => a.contains(time));
+    if (byTime.length) return byTime;
   }
-  return [...article.querySelectorAll('a[href*="/status/"]')].find(a => {
+  const all = [...article.querySelectorAll('a[href*="/status/"]')].filter(a => {
     if (a.closest("article") !== article || a.closest("form") || a.closest('[data-testid="quoteTweet"]')) return false;
     const href = a.getAttribute("href") || "";
     return /\/status\/\d+(?:$|[?#])/.test(href);
-  }) || null;
+  });
+  const topLevel = all.filter(a => !a.closest('[role="link"]'));
+  return topLevel.length ? topLevel : all;
+}
+function articleStatusLink(article) {
+  return articleStatusLinks(article)[0] || null;
 }
 function tweetArticles() {
   const byTestId = [...document.querySelectorAll('article[data-testid="tweet"]')];
@@ -72,6 +86,7 @@ function confirmedEmptyPostPage() {
   return "";
 }
 function blockedPage() {
+  if (recentRateLimit()) return "rate";
   const url = location.pathname.toLowerCase();
   if (/captcha|challenge|account\/access|login_challenge|suspended/.test(url)) return "challenge";
   const body = (document.body?.innerText || "").toLowerCase();
@@ -81,12 +96,7 @@ function blockedPage() {
 }
 function findArticle(id) {
   const re = new RegExp(`/status/${id}(?:$|[?#])`);
-  return tweetArticles().find(a => {
-    const time = a.querySelector("time");
-    if (time) return [...a.querySelectorAll('a[href*="/status/"]')].some(x => x.contains(time) && re.test(x.getAttribute("href") || ""));
-    const link = articleStatusLink(a);
-    return !!(link && re.test(link.getAttribute("href") || ""));
-  });
+  return tweetArticles().find(a => articleStatusLinks(a).some(x => re.test(x.getAttribute("href") || "")));
 }
 function redirectedStatusId(originalId) {
   const m = location.pathname.match(/\/status\/(\d+)(?:$|[/?#])/);
@@ -187,16 +197,11 @@ function button(article, type, active) {
 function isOwner(article, username, id) {
   const u = username.toLowerCase();
   const time = article.querySelector("time");
-  if (time) {
-    return [...article.querySelectorAll('a[role="link"], a[href^="/"]')].some(a => {
-      const href = (a.getAttribute("href") || "").toLowerCase().split(/[?#]/)[0];
-      return a.contains(time) && (href === `/${u}` || href === `/${u}/status/${id}`);
-    });
-  }
-  const link = articleStatusLink(article);
-  if (!link) return false;
-  const href = (link.getAttribute("href") || "").toLowerCase().split(/[?#]/)[0];
-  return href === `/${u}/status/${id}`;
+  return articleStatusLinks(article).some(a => {
+    const href = (a.getAttribute("href") || "").toLowerCase().split(/[?#]/)[0];
+    if (href === `/${u}/status/${id}`) return true;
+    return !!time && a.contains(time) && href === `/${u}`;
+  });
 }
 function challengeInDialog() {
   const s = blockedPage(); return s;
@@ -494,9 +499,13 @@ async function run(m) {
   if (dryRun) return { skipped: planned.length ? 0 : 1, message: `DRY RUN ${item.id}: ${planned.length ? `would ${planned.join(", then ")}` : "no enabled actions match current state"}; ownership ${own ? "verified" : "not yours"}.` };
   let changes = [];
   if ((timeline ? timeline.unlikePosts : actions.unlike) && likeState === "on") {
-    const control = button(article, "like", true); if (!control) return { errors: 1, message: `Unlike control disappeared for ${item.id}; stopped safely.` };
+    const control = button(article, "like", true); if (!control) return { errors: 1, message: `Unlike control disappeared for ${item.id}; skipped.` };
     control.click();
-    if (!await waitFor(() => stateButton(findArticle(targetId) || article, "like") === "off", 8000)) return { challenge: !!blockedPage(), errors: 1, message: `Unlike did not verify for ${item.id}; stopped safely.` };
+    if (!await waitFor(() => stateButton(findArticle(targetId) || article, "like") === "off" || !!blockedPage(), 8000)) {
+      return { errors: 1, message: `Unlike did not verify for ${item.id}; skipped.` };
+    }
+    const block = blockedPage();
+    if (block) return { challenge: block === "challenge", rateLimited: block === "rate", retryAfterMs: lastRateLimitRetryMs, message: `Stopped: X returned a ${block === "rate" ? "rate limit (429 / Too many requests)" : "security challenge"} while unliking ${item.id}.` };
     changes.push("unliked"); await sleep(900);
   }
   if (cancelled(version)) return { ...countChanges(changes), cancelled: true, message: `Paused or stopped while processing ${item.id}.` };
@@ -504,10 +513,17 @@ async function run(m) {
   if (tryUndoRepost) {
     const result = await undoRepostControl(targetId, version, !timeline && archiveRepost);
     if (result.cancelled) return { ...countChanges(changes), cancelled: true, message: `Paused or stopped before confirming repost removal of ${item.id}.` };
-    if (result.challenge) return { ...countChanges(changes), challenge: true, message: `X displayed a challenge while removing repost ${item.id}.` };
+    if (result.challenge) {
+      const rate = recentRateLimit() || blockedPage() === "rate";
+      return { ...countChanges(changes), challenge: !rate, rateLimited: rate, retryAfterMs: lastRateLimitRetryMs, message: rate ? `Stopped: X returned a rate limit (429 / Too many requests) while removing repost ${item.id}.` : `X displayed a challenge while removing repost ${item.id}.` };
+    }
     if (result.disabled) return { ...countChanges(changes), skipped: 1, message: `Skipped repost ${item.id}: Undo repost button is disabled on X.` };
     if (!result.notReposted) {
-      if (!result.ok) return { ...countChanges(changes), errors: 1, message: `${result.error} Item ${item.id} was not advanced.` };
+      if (!result.ok) {
+        const block = blockedPage();
+        if (block) return { ...countChanges(changes), challenge: block === "challenge", rateLimited: block === "rate", retryAfterMs: lastRateLimitRetryMs, message: `Stopped: X returned a ${block === "rate" ? "rate limit (429 / Too many requests)" : "security challenge"} while removing repost ${item.id}.` };
+        return { ...countChanges(changes), errors: 1, message: `${result.error} Item ${item.id} was skipped.` };
+      }
       changes.push("repostUndone");
       if (timeline) return { ...countChanges(changes), message: `Verified repost removal for ${item.id}.` };
       await sleep(700);
@@ -559,9 +575,20 @@ async function run(m) {
       if (!confirm) { lastStep = "find Delete confirmation button"; dismissMenus(); await sleep(500); continue; }
       if (cancelled(version)) { dismissMenus(); return { ...countChanges(changes), cancelled: true, message: `Paused or stopped before confirming deletion of ${item.id}.` }; }
       confirm.click();
-      if (await waitFor(() => !findArticle(targetId) || /Post deleted|Your post was deleted/i.test(document.body.innerText), 10000)) { deleted = true; changes.push("deleted"); }
-      else if (blockedPage()) return { ...countChanges(changes), challenge: true, message: `X displayed a challenge while deleting ${item.id}.` };
-      else return { ...countChanges(changes), errors: 1, message: `X did not visibly confirm deletion for ${item.id}; no further deletion attempt was made.` };
+      const isDeleted = () => !findArticle(targetId) || /Post deleted|Your post was deleted/i.test(document.body.innerText);
+      if (!await waitFor(() => isDeleted() || !!blockedPage(), 800, 100) && confirm.isConnected && visible(confirm)) {
+        pressControl(confirm);
+      }
+      if (isDeleted() || await waitFor(() => isDeleted() || !!blockedPage(), 9200, 200)) {
+        const block = !isDeleted() && blockedPage();
+        if (block) return { ...countChanges(changes), challenge: block === "challenge", rateLimited: block === "rate", retryAfterMs: lastRateLimitRetryMs, message: `Stopped: X returned a ${block === "rate" ? "rate limit (429 / Too many requests)" : "security challenge"} while deleting ${item.id}.` };
+        deleted = true;
+        changes.push("deleted");
+      } else {
+        const block = blockedPage();
+        if (block) return { ...countChanges(changes), challenge: block === "challenge", rateLimited: block === "rate", retryAfterMs: lastRateLimitRetryMs, message: `Stopped: X returned a ${block === "rate" ? "rate limit (429 / Too many requests)" : "security challenge"} while deleting ${item.id}.` };
+        return { ...countChanges(changes), errors: 1, message: `X did not visibly confirm deletion for ${item.id}; skipped.` };
+      }
     }
     if (!deleted) return { ...countChanges(changes), errors: 1, message: `Delete did not verify after four attempts for ${item.id} (last step: ${lastStep}).` };
   }
@@ -574,7 +601,39 @@ async function run(m) {
           noDelete: !!actions.deleteOwn && (!own || archiveRepost)
         }
   );
-  return { ...countChanges(changes), skipped: changes.length ? 0 : 1, verified, message: `${changes.length ? `Verified ${changes.join(", ")}` : "No changes needed"} for ${item.id}${own ? " (account ownership verified)" : ""}.` };
+  const mainResult = {
+    ...countChanges(changes),
+    skipped: changes.length ? 0 : 1,
+    verified,
+    message: `${changes.length ? `Verified ${changes.join(", ")}` : "No changes needed"} for ${item.id}${own ? " (account ownership verified)" : ""}.`
+  };
+  if (!timeline && m.cleanAllOnPage && !m._isExtra && !cancelled(version)) {
+    const extraResults = [];
+    const seenExtras = new Set([String(item.id), String(targetId)]);
+    for (const extraArticle of tweetArticles()) {
+      if (cancelled(version)) break;
+      const extraId = loadedArticleId(extraArticle);
+      if (!extraId || seenExtras.has(extraId)) continue;
+      seenExtras.add(extraId);
+      if (!isOwner(extraArticle, username, extraId)) continue;
+      const extraRes = await run({ ...m, item: { id: extraId, kind: "tweet", archiveRepost: false }, _isExtra: true });
+      extraResults.push({ id: extraId, result: extraRes });
+      if (extraRes.challenge || extraRes.rateLimited || extraRes.cancelled) {
+        return {
+          ...mainResult,
+          extraResults,
+          challenge: !!extraRes.challenge,
+          rateLimited: !!extraRes.rateLimited,
+          retryAfterMs: extraRes.retryAfterMs || 0,
+          cancelled: !!extraRes.cancelled,
+          message: extraRes.message || mainResult.message
+        };
+      }
+      if (!dryRun) await sleep(1200);
+    }
+    if (extraResults.length) mainResult.extraResults = extraResults;
+  }
+  return mainResult;
 }
 function loadedArticleId(article) {
   const link = articleStatusLink(article);
@@ -599,10 +658,10 @@ async function cleanLoaded(m) {
       const target = candidates[0];
       const result = await run({ ...m, item: { id: target.id, kind: "loaded" } });
       chrome.runtime.sendMessage({ type: "LOADED_ITEM", itemId: target.id, runToken: m.runToken, result });
-      if (result.challenge || result.rateLimited || result.errors) return;
+      if (result.challenge || result.rateLimited) return;
       if (!result.cancelled) seen.add(target.id);
       if (cancelled(version)) return;
-      if (result.skipped) continue;
+      if (result.skipped || result.errors) continue;
       await sleep(Math.floor(m.minDelay + Math.random() * (m.maxDelay - m.minDelay + 1)) * 1000);
       continue;
     }

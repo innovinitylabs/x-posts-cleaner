@@ -1,0 +1,75 @@
+(() => {
+  if (window.__xacNetMonitorInstalled) return;
+  window.__xacNetMonitorInstalled = true;
+
+  function parseRetryAfter(header) {
+    if (!header) return 0;
+    const secs = Number(header);
+    if (!Number.isNaN(secs) && secs > 0) return secs * 1000;
+    const dateMs = Date.parse(header);
+    return !Number.isNaN(dateMs) && dateMs > Date.now() ? dateMs - Date.now() : 0;
+  }
+
+  function emitRateLimit(detail) {
+    try {
+      window.dispatchEvent(new CustomEvent("xac:rate-limit", { detail }));
+    } catch {}
+  }
+
+  function isXApiUrl(url) {
+    return typeof url === "string" && /^https:\/\/([^/]+\.)?(x|twitter)\.com\//i.test(url);
+  }
+
+  const origFetch = window.fetch;
+  if (typeof origFetch === "function") {
+    window.fetch = async function (...args) {
+      const response = await origFetch.apply(this, args);
+      try {
+        const reqUrl = typeof args[0] === "string" ? args[0] : (args[0]?.url || response?.url || "");
+        if (response && (response.status === 429 || (isXApiUrl(reqUrl) && response.status >= 400))) {
+          if (response.status === 429) {
+            emitRateLimit({
+              status: 429,
+              retryAfterMs: parseRetryAfter(response.headers?.get("retry-after")),
+              url: reqUrl
+            });
+          } else if (/\/i\/api\//i.test(reqUrl)) {
+            response.clone().text().then(text => {
+              if (/rate limit|too many requests|"code"\s*:\s*88\b/i.test(text)) {
+                emitRateLimit({ status: response.status, retryAfterMs: 0, url: reqUrl });
+              }
+            }).catch(() => {});
+          }
+        }
+      } catch {}
+      return response;
+    };
+  }
+
+  const origOpen = XMLHttpRequest.prototype.open;
+  const origSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+    this.__xacUrl = typeof url === "string" ? url : String(url || "");
+    return origOpen.apply(this, [method, url, ...rest]);
+  };
+  XMLHttpRequest.prototype.send = function (...args) {
+    this.addEventListener("loadend", function () {
+      try {
+        const url = this.responseURL || this.__xacUrl || "";
+        if (this.status === 429) {
+          emitRateLimit({
+            status: 429,
+            retryAfterMs: parseRetryAfter(this.getResponseHeader("retry-after")),
+            url
+          });
+        } else if (this.status >= 400 && /\/i\/api\//i.test(url)) {
+          const text = typeof this.responseText === "string" ? this.responseText : "";
+          if (/rate limit|too many requests|"code"\s*:\s*88\b/i.test(text)) {
+            emitRateLimit({ status: this.status, retryAfterMs: 0, url });
+          }
+        }
+      } catch {}
+    }, { once: true });
+    return origSend.apply(this, args);
+  };
+})();
