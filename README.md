@@ -30,6 +30,17 @@ A Chrome Manifest V3 extension for reviewing and cleaning up your X (formerly Tw
 
 ---
 
+## Download Your X Archive
+
+If you want to use **Archive cleanup**, export your data from X first:
+
+1. Open X (`x.com`) and go to **More** → **Settings and privacy** → **Your account** → **Download an archive of your data**.
+2. Confirm your password / verification code and click **Request archive**.
+3. When X notifies you that the export is ready (often up to 24 hours), download and unzip the archive `.zip` file.
+4. Inside the extracted folder, locate `data/tweets.js` and/or `data/like.js` to import into the extension.
+
+---
+
 ## User Manual
 
 ### 1. Common Setup
