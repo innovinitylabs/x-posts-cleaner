@@ -16,6 +16,67 @@
     } catch {}
   }
 
+  function emitDeleteOk(url) {
+    try {
+      window.dispatchEvent(new CustomEvent("xac:delete-ok", { detail: { url } }));
+    } catch {}
+  }
+
+  let blockHomeUntil = 0;
+  window.addEventListener("xac:block-home-nav", e => {
+    const ms = Math.max(0, Number(e?.detail?.durationMs) || 0);
+    blockHomeUntil = ms > 0 ? Date.now() + ms : 0;
+  });
+
+  function isOnStatusPage() {
+    return /\/status\/\d+/i.test(location.pathname);
+  }
+
+  function isBlockedHomeTarget(url) {
+    if (Date.now() > blockHomeUntil) return false;
+    if (!url) return false;
+    try {
+      const u = new URL(String(url), location.origin);
+      return u.origin === location.origin && /^\/(home)?\/?$/i.test(u.pathname);
+    } catch {
+      return false;
+    }
+  }
+
+  if (window.navigation && typeof window.navigation.addEventListener === "function") {
+    window.navigation.addEventListener("navigate", e => {
+      try {
+        if (Date.now() <= blockHomeUntil && e.cancelable) {
+          const dest = e.destination?.url;
+          if (isBlockedHomeTarget(dest) || (e.navigationType === "traverse" && isOnStatusPage())) {
+            e.preventDefault();
+          }
+        }
+      } catch {}
+    });
+  }
+
+  const origPushState = history.pushState;
+  const origReplaceState = history.replaceState;
+  const origBack = history.back;
+  const origGo = history.go;
+  history.pushState = function (state, unused, url) {
+    if (isBlockedHomeTarget(url)) return;
+    return origPushState.apply(this, arguments);
+  };
+  history.replaceState = function (state, unused, url) {
+    if (isBlockedHomeTarget(url)) return;
+    return origReplaceState.apply(this, arguments);
+  };
+  history.back = function () {
+    if (Date.now() <= blockHomeUntil && isOnStatusPage()) return;
+    return origBack.apply(this, arguments);
+  };
+  history.go = function (delta) {
+    if (Date.now() <= blockHomeUntil && isOnStatusPage() && Number(delta) < 0) return;
+    return origGo.apply(this, arguments);
+  };
+
   function isXApiUrl(url) {
     return typeof url === "string" && /^https:\/\/([^/]+\.)?(x|twitter)\.com\//i.test(url);
   }
@@ -26,7 +87,11 @@
       const response = await origFetch.apply(this, args);
       try {
         const reqUrl = typeof args[0] === "string" ? args[0] : (args[0]?.url || response?.url || "");
-        if (response && (response.status === 429 || (isXApiUrl(reqUrl) && response.status >= 400))) {
+        if (response && response.ok && /\/DeleteTweet(?:$|[?/])/i.test(reqUrl)) {
+          response.clone().text().then(text => {
+            if (!/"errors"\s*:\s*\[/.test(text)) emitDeleteOk(reqUrl);
+          }).catch(() => {});
+        } else if (response && (response.status === 429 || (isXApiUrl(reqUrl) && response.status >= 400))) {
           if (response.status === 429) {
             emitRateLimit({
               status: 429,
