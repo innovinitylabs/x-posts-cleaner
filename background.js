@@ -38,6 +38,12 @@ const DEFAULTS = {
 
 let historyCache = null;
 let lockChain = Promise.resolve();
+let shortWaitTimer = null;
+
+function clearWaitTimers() {
+  if (shortWaitTimer) { clearTimeout(shortWaitTimer); shortWaitTimer = null; }
+  return chrome.alarms.clear("nextItem");
+}
 
 function serialized(fn) {
   const next = lockChain.then(fn, fn);
@@ -246,12 +252,23 @@ async function broadcast(s, h) {
 function delaySeconds(s) { return Math.floor(Number(s.minDelay || 30) + Math.random() * (Number(s.maxDelay || 90) - Number(s.minDelay || 30) + 1)); }
 
 async function scheduleArchiveWait(s, delayMs, h) {
-  await chrome.alarms.clear("nextItem");
-  if (delayMs >= 30000) {
-    await chrome.alarms.create("nextItem", { when: s.waitingUntil });
-  } else {
-    try { await chrome.tabs.sendMessage(s.tabId, { type: "WAIT_NEXT", delayMs, runToken: s.runToken }); }
-    catch { s.status = "halted"; addLog(s, "Could not schedule the selected short wait in the X tab. Reload the page, then resume."); await save(s); }
+  await clearWaitTimers();
+  await chrome.alarms.create("nextItem", { when: s.waitingUntil });
+  if (delayMs < 30000) {
+    const token = s.runToken;
+    shortWaitTimer = setTimeout(() => {
+      shortWaitTimer = null;
+      serialized(async () => {
+        const cur = await getState();
+        const hist = await getHistory();
+        if (cur.status === "running" && cur.mode === "archive" && cur.runToken === token && cur.waitingUntil) {
+          cur.waitingUntil = null;
+          cur.pageReady = false;
+          await save(cur);
+          await openCurrent(cur, hist);
+        }
+      });
+    }, Math.max(0, delayMs));
   }
   await broadcast(s, h);
 }
@@ -333,6 +350,7 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
     let s = await getState();
     let h = await getHistory();
     if (m.type === "GET_STATE") { reply(publicState(s, h)); return; }
+    if (m.type === "IS_ACTIVE_TAB") { reply({ active: s.status === "running" && !!sender.tab && sender.tab.id === s.tabId }); return; }
     if (m.type === "SAVE_PREFS") {
       if (typeof m.username === "string") s.username = m.username.trim().replace(/^@/, "");
       if (typeof m.dryRun === "boolean") s.dryRun = m.dryRun;
@@ -669,7 +687,8 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
         const waitMs = rateLimitWaitMs(s, result);
         s.waitingUntil = Date.now() + waitMs;
         s.pageReady = false;
-        addLog(s, `Rate limit (429) detected. Auto-waiting about ${Math.ceil(waitMs / 60000)} minutes before retrying post ${m.itemId}.`);
+        addLog(s, `Rate limit (429) detected. Parking tab on about:blank and auto-waiting about ${Math.ceil(waitMs / 60000)} minutes before retrying post ${m.itemId}.`);
+        if (s.tabId) chrome.tabs.update(s.tabId, { url: "about:blank" }).catch(() => {});
         await save(s); reply({ ok: true }); await scheduleArchiveWait(s, waitMs, h); return;
       }
       if (result.cancelled) {
@@ -708,6 +727,7 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
       if (s.index >= s.queue.length) {
         s.status = "complete";
         s.waitingUntil = null;
+        if (s.tabId) chrome.tabs.sendMessage(s.tabId, { type: "SET_NET_ACTIVE", active: false }).catch(() => {});
         addLog(s, "Queue complete.");
         await save(s); reply({ ok: true }); await broadcast(s, h); return;
       }
@@ -719,6 +739,7 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
       }
       s.waitingUntil = Date.now() + wait * 1000;
       addLog(s, `Waiting about ${wait} seconds before the next post.`);
+      if (s.tabId && wait >= 3) chrome.tabs.update(s.tabId, { url: "about:blank" }).catch(() => {});
       await save(s);
       reply({ ok: true });
       await scheduleArchiveWait(s, wait * 1000, h);

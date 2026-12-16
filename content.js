@@ -3,9 +3,13 @@ let cancelVersion = 0;
 let waitTimer = null;
 let lastRateLimitAt = 0;
 let lastRateLimitRetryMs = 0;
+let lastDeleteOkAt = 0;
 window.addEventListener("xac:rate-limit", e => {
   lastRateLimitAt = Date.now();
   lastRateLimitRetryMs = Math.max(0, Number(e?.detail?.retryAfterMs) || 0);
+});
+window.addEventListener("xac:delete-ok", () => {
+  lastDeleteOkAt = Date.now();
 });
 function recentRateLimit(withinMs = 20000) {
   return lastRateLimitAt > 0 && (Date.now() - lastRateLimitAt) <= withinMs;
@@ -508,7 +512,36 @@ async function run(m) {
       };
     }
   }
-  if (dryRun) return { skipped: planned.length ? 0 : 1, message: `DRY RUN ${item.id}: ${planned.length ? `would ${planned.join(", then ")}` : "no enabled actions match current state"}; ownership ${own ? "verified" : "not yours"}.` };
+  let extraResults = [];
+  if (!timeline && m.cleanAllOnPage && !m._isExtra && !cancelled(version)) {
+    const seenExtras = new Set([String(item.id), String(targetId)]);
+    for (const extraArticle of tweetArticles()) {
+      if (cancelled(version)) break;
+      const extraId = loadedArticleId(extraArticle);
+      if (!extraId || seenExtras.has(extraId)) continue;
+      seenExtras.add(extraId);
+      if (!isOwner(extraArticle, username, extraId)) continue;
+      const extraRes = await run({ ...m, item: { id: extraId, kind: "tweet", archiveRepost: false }, _isExtra: true });
+      extraResults.push({ id: extraId, result: extraRes });
+      if (extraRes.challenge || extraRes.rateLimited || extraRes.cancelled) {
+        return {
+          extraResults,
+          challenge: !!extraRes.challenge,
+          rateLimited: !!extraRes.rateLimited,
+          retryAfterMs: extraRes.retryAfterMs || 0,
+          cancelled: !!extraRes.cancelled,
+          message: extraRes.message
+        };
+      }
+      if (!dryRun) await sleep(1200);
+    }
+    article = findArticle(targetId) || article;
+  }
+  if (dryRun) {
+    const dry = { skipped: planned.length ? 0 : 1, message: `DRY RUN ${item.id}: ${planned.length ? `would ${planned.join(", then ")}` : "no enabled actions match current state"}; ownership ${own ? "verified" : "not yours"}.` };
+    if (extraResults.length) dry.extraResults = extraResults;
+    return dry;
+  }
   let changes = [];
   if ((timeline ? timeline.unlikePosts : actions.unlike) && likeState === "on") {
     const control = button(article, "like", true); if (!control) return { errors: 1, message: `Unlike control disappeared for ${item.id}; skipped.` };
@@ -586,8 +619,12 @@ async function run(m) {
       if (!confirm) await waitFor(() => !!(confirm = findDeleteConfirmButton()), 2000, 100);
       if (!confirm) { lastStep = "find Delete confirmation button"; dismissMenus(); await sleep(500); continue; }
       if (cancelled(version)) { dismissMenus(); return { ...countChanges(changes), cancelled: true, message: `Paused or stopped before confirming deletion of ${item.id}.` }; }
+      const deleteStartedAt = Date.now();
+      window.dispatchEvent(new CustomEvent("xac:block-home-nav", { detail: { durationMs: 6000 } }));
       confirm.click();
-      const isDeleted = () => !findArticle(targetId) || /Post deleted|Your post was deleted/i.test(document.body.innerText);
+      const isDeleted = () => !findArticle(targetId)
+        || /Post deleted|Your post was deleted|This post was deleted/i.test(document.body.innerText)
+        || lastDeleteOkAt >= deleteStartedAt;
       if (!await waitFor(() => isDeleted() || !!blockedPage(), 800, 100) && confirm.isConnected && visible(confirm)) {
         pressControl(confirm);
       }
@@ -619,32 +656,7 @@ async function run(m) {
     verified,
     message: `${changes.length ? `Verified ${changes.join(", ")}` : "No changes needed"} for ${item.id}${own ? " (account ownership verified)" : ""}.`
   };
-  if (!timeline && m.cleanAllOnPage && !m._isExtra && !cancelled(version)) {
-    const extraResults = [];
-    const seenExtras = new Set([String(item.id), String(targetId)]);
-    for (const extraArticle of tweetArticles()) {
-      if (cancelled(version)) break;
-      const extraId = loadedArticleId(extraArticle);
-      if (!extraId || seenExtras.has(extraId)) continue;
-      seenExtras.add(extraId);
-      if (!isOwner(extraArticle, username, extraId)) continue;
-      const extraRes = await run({ ...m, item: { id: extraId, kind: "tweet", archiveRepost: false }, _isExtra: true });
-      extraResults.push({ id: extraId, result: extraRes });
-      if (extraRes.challenge || extraRes.rateLimited || extraRes.cancelled) {
-        return {
-          ...mainResult,
-          extraResults,
-          challenge: !!extraRes.challenge,
-          rateLimited: !!extraRes.rateLimited,
-          retryAfterMs: extraRes.retryAfterMs || 0,
-          cancelled: !!extraRes.cancelled,
-          message: extraRes.message || mainResult.message
-        };
-      }
-      if (!dryRun) await sleep(1200);
-    }
-    if (extraResults.length) mainResult.extraResults = extraResults;
-  }
+  if (extraResults.length) mainResult.extraResults = extraResults;
   return mainResult;
 }
 function loadedArticleId(article) {
@@ -685,12 +697,17 @@ async function cleanLoaded(m) {
   if (!cancelled(version)) chrome.runtime.sendMessage({ type: "LOADED_DONE", runToken: m.runToken });
 }
 function countChanges(a) { return { unliked: a.includes("unliked") ? 1 : 0, repostUndone: a.includes("repostUndone") ? 1 : 0, deleted: a.includes("deleted") ? 1 : 0 }; }
+function setNetFilterActive(active) {
+  window.dispatchEvent(new CustomEvent("xac:set-active", { detail: { active: !!active } }));
+}
+chrome.runtime.sendMessage({ type: "IS_ACTIVE_TAB" }).then(r => setNetFilterActive(!!r?.active)).catch(() => {});
 chrome.runtime.onMessage.addListener((m, sender, respond) => {
-  if (m.type === "CANCEL") { cancelVersion++; if (waitTimer) clearTimeout(waitTimer); waitTimer = null; respond({ ok: true }); return; }
+  if (m.type === "CANCEL") { cancelVersion++; if (waitTimer) clearTimeout(waitTimer); waitTimer = null; setNetFilterActive(false); respond({ ok: true }); return; }
+  if (m.type === "SET_NET_ACTIVE") { setNetFilterActive(!!m.active); respond({ ok: true }); return; }
   if (m.type === "WAIT_NEXT") { const version = cancelVersion; if (waitTimer) clearTimeout(waitTimer); waitTimer = setTimeout(() => { waitTimer = null; if (!cancelled(version)) chrome.runtime.sendMessage({ type: "NEXT_ITEM_READY", runToken: m.runToken }); }, Math.max(0, Number(m.delayMs) || 0)); respond({ ok: true }); return; }
-  if (m.type === "CLEAN_LOADED") { cleanLoaded(m).catch(e => chrome.runtime.sendMessage({ type: "LOADED_ITEM", itemId: "", runToken: m.runToken, result: { errors: 1, message: `Loaded-page scan error: ${e.message}` } })); respond({ ok: true }); return true; }
+  if (m.type === "CLEAN_LOADED") { setNetFilterActive(true); cleanLoaded(m).finally(() => setNetFilterActive(false)).catch(e => chrome.runtime.sendMessage({ type: "LOADED_ITEM", itemId: "", runToken: m.runToken, result: { errors: 1, message: `Loaded-page scan error: ${e.message}` } })); respond({ ok: true }); return true; }
   if (m.type === "CHECK_PAGE") { if (/\/status\/\d+/.test(location.pathname)) chrome.runtime.sendMessage({ type: "PAGE_READY" }).catch(() => {}); respond({ ok: true }); return; }
-  if (m.type === "PROCESS") { run(m).then(result => chrome.runtime.sendMessage({ type: "ITEM_RESULT", itemId: m.item.id, runToken: m.runToken, result })).catch(e => chrome.runtime.sendMessage({ type: "ITEM_RESULT", itemId: m.item.id, runToken: m.runToken, result: { errors: 1, message: `Page processing error: ${e.message}` } })); respond({ ok: true }); return true; }
+  if (m.type === "PROCESS") { setNetFilterActive(true); run(m).then(result => chrome.runtime.sendMessage({ type: "ITEM_RESULT", itemId: m.item.id, runToken: m.runToken, result })).catch(e => chrome.runtime.sendMessage({ type: "ITEM_RESULT", itemId: m.item.id, runToken: m.runToken, result: { errors: 1, message: `Page processing error: ${e.message}` } })); respond({ ok: true }); return true; }
 });
 if (/\/status\/\d+/.test(location.pathname)) {
   chrome.runtime.sendMessage({ type: "PAGE_READY" }).catch(() => {});

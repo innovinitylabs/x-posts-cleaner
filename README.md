@@ -30,6 +30,17 @@ A Chrome Manifest V3 extension for reviewing and cleaning up your X (formerly Tw
 
 ---
 
+## Download Your X Archive
+
+If you want to use **Archive cleanup**, export your data from X first:
+
+1. Open X (`x.com`) and go to **More** → **Settings and privacy** → **Your account** → **Download an archive of your data**.
+2. Confirm your password / verification code and click **Request archive**.
+3. When X notifies you that the export is ready (often up to 24 hours), download and unzip the archive `.zip` file.
+4. Inside the extracted folder, locate `data/tweets.js` and/or `data/like.js` to import into the extension.
+
+---
+
 ## User Manual
 
 ### 1. Common Setup
@@ -45,7 +56,7 @@ A Chrome Manifest V3 extension for reviewing and cleaning up your X (formerly Tw
    - **Unlike posts currently liked**: Unlikes active likes.
    - **Undo reposts currently active**: Undoes active reposts (`RT @…` entries are only unreposted if X shows an active Undo repost control; they are never deleted as own posts).
    - **Delete only posts owned by this account**: Deletes posts only after confirming your username owns the post permalink.
-   - **Also clean my other visible posts on each opened page**: After handling the target post, also cleans other visible posts owned by you on that same opened page (such as replies in a thread) and remembers them so the queue skips them later.
+   - **Also clean my other visible posts on each opened page**: Before deleting the opened post, cleans other visible posts owned by you on that same opened page (such as replies in a thread) and remembers them so the queue skips them later.
 3. **Archive navigation**:
    - **Reuse the current X tab**: Processes posts in your currently active X tab (open X in that tab before starting).
    - **Use a dedicated X tab**: Opens and reuses a separate X tab for cleanup.
@@ -71,7 +82,7 @@ A Chrome Manifest V3 extension for reviewing and cleaning up your X (formerly Tw
 - **Clear remembered**: Clears saved `cleanerDoneHistory` for the entered username (or all accounts if blank; requires a two-click confirmation).
 
 ### 5. Rate Limits & Challenges
-- **HTTP `429` / Too many requests**: The extension automatically waits (`Retry-After` if provided, otherwise 5 → 10 → 15 minutes) and retries/resumes automatically via Chrome alarms.
+- **HTTP `429` / Too many requests**: The extension automatically waits (`Retry-After` if provided, otherwise 5 → 10 → 15 minutes) and retries/resumes automatically via Chrome alarms. It also blocks X’s automatic post-delete redirects away from `/status/{id}`, parks the archive tab on `about:blank` between posts (for waits ≥ 3s) and during `429` cooldowns so X doesn’t load feeds in the background, and filters out noisy background requests (telemetry, `HomeTimeline`, notifications, badge counts, `live_pipeline`, Grok sidebar calls) on the active cleanup tab while running.
 - **Security challenge / Sign-out**: Processing halts with **Stopped for review** so you can resolve the prompt manually in the X tab before clicking **Resume**.
 - **Single-post verification errors**: Non-rate-limit verification failures on an individual post are logged in **Activity**, counted under `errors`, and skipped without halting the batch (and are not marked done in history).
 
@@ -84,7 +95,7 @@ A Chrome Manifest V3 extension for reviewing and cleaning up your X (formerly Tw
 - `parser.js` — Parses `tweets.js` / `like.js` archive exports (`window.YTD.*` or JSON arrays) and flags `RT @…` entries.
 - `background.js` — Service worker managing queues, alarms/waits, state persistence (`cleanerState`), and per-account done history (`cleanerDoneHistory`).
 - `content.js` — Page automation for locating posts, verifying ownership/state, clicking visible X controls, and scanning loaded timelines.
-- `net-monitor.js` — `MAIN`-world `fetch`/`XMLHttpRequest` observer that signals HTTP `429` and API rate-limit responses to `content.js`.
+- `net-monitor.js` — `MAIN`-world `fetch`/`XMLHttpRequest`/`sendBeacon` observer and router guard that signals HTTP `429` / `DeleteTweet` responses to `content.js`, blocks post-delete redirects away from `/status/{id}`, and suppresses noisy background X requests while the cleanup tab is actively running.
 
 ---
 
