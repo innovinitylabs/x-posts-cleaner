@@ -70,11 +70,11 @@
   }
 
   function isBlockedHomeTarget(url) {
-    if (Date.now() > blockHomeUntil) return false;
+    if (Date.now() > blockHomeUntil || !isOnStatusPage()) return false;
     if (!url) return false;
     try {
       const u = new URL(String(url), location.origin);
-      return u.origin === location.origin && /^\/(home)?\/?$/i.test(u.pathname);
+      return u.origin === location.origin && !/\/status\/\d+/i.test(u.pathname);
     } catch {
       return false;
     }

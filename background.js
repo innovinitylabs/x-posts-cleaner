@@ -38,6 +38,12 @@ const DEFAULTS = {
 
 let historyCache = null;
 let lockChain = Promise.resolve();
+let shortWaitTimer = null;
+
+function clearWaitTimers() {
+  if (shortWaitTimer) { clearTimeout(shortWaitTimer); shortWaitTimer = null; }
+  return chrome.alarms.clear("nextItem");
+}
 
 function serialized(fn) {
   const next = lockChain.then(fn, fn);
@@ -246,12 +252,23 @@ async function broadcast(s, h) {
 function delaySeconds(s) { return Math.floor(Number(s.minDelay || 30) + Math.random() * (Number(s.maxDelay || 90) - Number(s.minDelay || 30) + 1)); }
 
 async function scheduleArchiveWait(s, delayMs, h) {
-  await chrome.alarms.clear("nextItem");
-  if (delayMs >= 30000) {
-    await chrome.alarms.create("nextItem", { when: s.waitingUntil });
-  } else {
-    try { await chrome.tabs.sendMessage(s.tabId, { type: "WAIT_NEXT", delayMs, runToken: s.runToken }); }
-    catch { s.status = "halted"; addLog(s, "Could not schedule the selected short wait in the X tab. Reload the page, then resume."); await save(s); }
+  await clearWaitTimers();
+  await chrome.alarms.create("nextItem", { when: s.waitingUntil });
+  if (delayMs < 30000) {
+    const token = s.runToken;
+    shortWaitTimer = setTimeout(() => {
+      shortWaitTimer = null;
+      serialized(async () => {
+        const cur = await getState();
+        const hist = await getHistory();
+        if (cur.status === "running" && cur.mode === "archive" && cur.runToken === token && cur.waitingUntil) {
+          cur.waitingUntil = null;
+          cur.pageReady = false;
+          await save(cur);
+          await openCurrent(cur, hist);
+        }
+      });
+    }, Math.max(0, delayMs));
   }
   await broadcast(s, h);
 }
@@ -722,6 +739,7 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
       }
       s.waitingUntil = Date.now() + wait * 1000;
       addLog(s, `Waiting about ${wait} seconds before the next post.`);
+      if (s.tabId && wait >= 3) chrome.tabs.update(s.tabId, { url: "about:blank" }).catch(() => {});
       await save(s);
       reply({ ok: true });
       await scheduleArchiveWait(s, wait * 1000, h);
