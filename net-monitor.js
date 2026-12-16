@@ -23,10 +23,47 @@
   }
 
   let blockHomeUntil = 0;
+  let netFilterActive = false;
   window.addEventListener("xac:block-home-nav", e => {
     const ms = Math.max(0, Number(e?.detail?.durationMs) || 0);
     blockHomeUntil = ms > 0 ? Date.now() + ms : 0;
   });
+  window.addEventListener("xac:set-active", e => {
+    netFilterActive = !!e?.detail?.active;
+  });
+
+  const NOISY_GQL_OPS = new Set([
+    "HomeTimeline",
+    "HomeLatestTimeline",
+    "ExplorePage",
+    "Trends",
+    "GenericTimelineById",
+    "WhoToFollow",
+    "ConnectTabTimeline",
+    "NotificationsTimeline",
+    "ViewerUserNotifications",
+    "DataSaverMode",
+    "FetchUnreadCount"
+  ]);
+
+  function shouldBlockBackgroundRequest(url) {
+    if (!netFilterActive || typeof url !== "string") return false;
+    try {
+      const u = new URL(url, location.origin);
+      if (!/(^|\.)(x|twitter)\.com$/i.test(u.hostname)) return false;
+      const p = u.pathname;
+      if (/^\/i\/api\/1\.1\/jot\//i.test(p)) return true;
+      if (/^\/i\/api\/1\.1\/live_pipeline\//i.test(p)) return true;
+      if (/^\/i\/api\/(1\.1|2)\/badge_count\//i.test(p)) return true;
+      if (/^\/i\/api\/2\/notifications\//i.test(p)) return true;
+      const gql = p.match(/^\/i\/api\/graphql\/[^/]+\/([^/?]+)/i);
+      if (gql) {
+        const op = gql[1];
+        if (NOISY_GQL_OPS.has(op) || /^Grok/i.test(op)) return true;
+      }
+    } catch {}
+    return false;
+  }
 
   function isOnStatusPage() {
     return /\/status\/\d+/i.test(location.pathname);
@@ -81,27 +118,39 @@
     return typeof url === "string" && /^https:\/\/([^/]+\.)?(x|twitter)\.com\//i.test(url);
   }
 
+  const origSendBeacon = navigator.sendBeacon?.bind(navigator);
+  if (typeof origSendBeacon === "function") {
+    navigator.sendBeacon = function (url, data) {
+      if (shouldBlockBackgroundRequest(String(url || ""))) return true;
+      return origSendBeacon(url, data);
+    };
+  }
+
   const origFetch = window.fetch;
   if (typeof origFetch === "function") {
     window.fetch = async function (...args) {
+      const reqUrl = typeof args[0] === "string" ? args[0] : (args[0]?.url || "");
+      if (shouldBlockBackgroundRequest(reqUrl)) {
+        return new Response('{"data":{}}', { status: 200, headers: { "Content-Type": "application/json" } });
+      }
       const response = await origFetch.apply(this, args);
       try {
-        const reqUrl = typeof args[0] === "string" ? args[0] : (args[0]?.url || response?.url || "");
-        if (response && response.ok && /\/DeleteTweet(?:$|[?/])/i.test(reqUrl)) {
+        const finalUrl = reqUrl || response?.url || "";
+        if (response && response.ok && /\/DeleteTweet(?:$|[?/])/i.test(finalUrl)) {
           response.clone().text().then(text => {
-            if (!/"errors"\s*:\s*\[/.test(text)) emitDeleteOk(reqUrl);
+            if (!/"errors"\s*:\s*\[/.test(text)) emitDeleteOk(finalUrl);
           }).catch(() => {});
-        } else if (response && (response.status === 429 || (isXApiUrl(reqUrl) && response.status >= 400))) {
+        } else if (response && (response.status === 429 || (isXApiUrl(finalUrl) && response.status >= 400))) {
           if (response.status === 429) {
             emitRateLimit({
               status: 429,
               retryAfterMs: parseRetryAfter(response.headers?.get("retry-after")),
-              url: reqUrl
+              url: finalUrl
             });
-          } else if (/\/i\/api\//i.test(reqUrl)) {
+          } else if (/\/i\/api\//i.test(finalUrl)) {
             response.clone().text().then(text => {
               if (/rate limit|too many requests|"code"\s*:\s*88\b/i.test(text)) {
-                emitRateLimit({ status: response.status, retryAfterMs: 0, url: reqUrl });
+                emitRateLimit({ status: response.status, retryAfterMs: 0, url: finalUrl });
               }
             }).catch(() => {});
           }

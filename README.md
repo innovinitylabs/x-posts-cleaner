@@ -82,7 +82,7 @@ If you want to use **Archive cleanup**, export your data from X first:
 - **Clear remembered**: Clears saved `cleanerDoneHistory` for the entered username (or all accounts if blank; requires a two-click confirmation).
 
 ### 5. Rate Limits & Challenges
-- **HTTP `429` / Too many requests**: The extension automatically waits (`Retry-After` if provided, otherwise 5 → 10 → 15 minutes) and retries/resumes automatically via Chrome alarms. It also blocks X’s automatic post-delete redirect back to `/home` so deleting a post doesn’t trigger extra `HomeTimeline` bursts.
+- **HTTP `429` / Too many requests**: The extension automatically waits (`Retry-After` if provided, otherwise 5 → 10 → 15 minutes) and retries/resumes automatically via Chrome alarms. It also blocks X’s automatic post-delete redirect back to `/home` so deleting a post doesn’t trigger extra `HomeTimeline` bursts, parks the archive tab on `about:blank` during `429` cooldowns, and filters out noisy background requests (telemetry, `HomeTimeline`, notifications, badge counts, `live_pipeline`, Grok sidebar calls) on the active cleanup tab while running.
 - **Security challenge / Sign-out**: Processing halts with **Stopped for review** so you can resolve the prompt manually in the X tab before clicking **Resume**.
 - **Single-post verification errors**: Non-rate-limit verification failures on an individual post are logged in **Activity**, counted under `errors`, and skipped without halting the batch (and are not marked done in history).
 
@@ -95,7 +95,7 @@ If you want to use **Archive cleanup**, export your data from X first:
 - `parser.js` — Parses `tweets.js` / `like.js` archive exports (`window.YTD.*` or JSON arrays) and flags `RT @…` entries.
 - `background.js` — Service worker managing queues, alarms/waits, state persistence (`cleanerState`), and per-account done history (`cleanerDoneHistory`).
 - `content.js` — Page automation for locating posts, verifying ownership/state, clicking visible X controls, and scanning loaded timelines.
-- `net-monitor.js` — `MAIN`-world `fetch`/`XMLHttpRequest` observer and router guard that signals HTTP `429` / `DeleteTweet` responses to `content.js` and blocks post-delete redirects to `/home`.
+- `net-monitor.js` — `MAIN`-world `fetch`/`XMLHttpRequest`/`sendBeacon` observer and router guard that signals HTTP `429` / `DeleteTweet` responses to `content.js`, blocks post-delete redirects to `/home`, and suppresses noisy background X requests while the cleanup tab is actively running.
 
 ---
 

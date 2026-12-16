@@ -333,6 +333,7 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
     let s = await getState();
     let h = await getHistory();
     if (m.type === "GET_STATE") { reply(publicState(s, h)); return; }
+    if (m.type === "IS_ACTIVE_TAB") { reply({ active: s.status === "running" && !!sender.tab && sender.tab.id === s.tabId }); return; }
     if (m.type === "SAVE_PREFS") {
       if (typeof m.username === "string") s.username = m.username.trim().replace(/^@/, "");
       if (typeof m.dryRun === "boolean") s.dryRun = m.dryRun;
@@ -669,7 +670,8 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
         const waitMs = rateLimitWaitMs(s, result);
         s.waitingUntil = Date.now() + waitMs;
         s.pageReady = false;
-        addLog(s, `Rate limit (429) detected. Auto-waiting about ${Math.ceil(waitMs / 60000)} minutes before retrying post ${m.itemId}.`);
+        addLog(s, `Rate limit (429) detected. Parking tab on about:blank and auto-waiting about ${Math.ceil(waitMs / 60000)} minutes before retrying post ${m.itemId}.`);
+        if (s.tabId) chrome.tabs.update(s.tabId, { url: "about:blank" }).catch(() => {});
         await save(s); reply({ ok: true }); await scheduleArchiveWait(s, waitMs, h); return;
       }
       if (result.cancelled) {
@@ -708,6 +710,7 @@ chrome.runtime.onMessage.addListener((m, sender, respond) => {
       if (s.index >= s.queue.length) {
         s.status = "complete";
         s.waitingUntil = null;
+        if (s.tabId) chrome.tabs.sendMessage(s.tabId, { type: "SET_NET_ACTIVE", active: false }).catch(() => {});
         addLog(s, "Queue complete.");
         await save(s); reply({ ok: true }); await broadcast(s, h); return;
       }

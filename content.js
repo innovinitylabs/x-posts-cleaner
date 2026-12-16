@@ -697,12 +697,17 @@ async function cleanLoaded(m) {
   if (!cancelled(version)) chrome.runtime.sendMessage({ type: "LOADED_DONE", runToken: m.runToken });
 }
 function countChanges(a) { return { unliked: a.includes("unliked") ? 1 : 0, repostUndone: a.includes("repostUndone") ? 1 : 0, deleted: a.includes("deleted") ? 1 : 0 }; }
+function setNetFilterActive(active) {
+  window.dispatchEvent(new CustomEvent("xac:set-active", { detail: { active: !!active } }));
+}
+chrome.runtime.sendMessage({ type: "IS_ACTIVE_TAB" }).then(r => setNetFilterActive(!!r?.active)).catch(() => {});
 chrome.runtime.onMessage.addListener((m, sender, respond) => {
-  if (m.type === "CANCEL") { cancelVersion++; if (waitTimer) clearTimeout(waitTimer); waitTimer = null; respond({ ok: true }); return; }
+  if (m.type === "CANCEL") { cancelVersion++; if (waitTimer) clearTimeout(waitTimer); waitTimer = null; setNetFilterActive(false); respond({ ok: true }); return; }
+  if (m.type === "SET_NET_ACTIVE") { setNetFilterActive(!!m.active); respond({ ok: true }); return; }
   if (m.type === "WAIT_NEXT") { const version = cancelVersion; if (waitTimer) clearTimeout(waitTimer); waitTimer = setTimeout(() => { waitTimer = null; if (!cancelled(version)) chrome.runtime.sendMessage({ type: "NEXT_ITEM_READY", runToken: m.runToken }); }, Math.max(0, Number(m.delayMs) || 0)); respond({ ok: true }); return; }
-  if (m.type === "CLEAN_LOADED") { cleanLoaded(m).catch(e => chrome.runtime.sendMessage({ type: "LOADED_ITEM", itemId: "", runToken: m.runToken, result: { errors: 1, message: `Loaded-page scan error: ${e.message}` } })); respond({ ok: true }); return true; }
+  if (m.type === "CLEAN_LOADED") { setNetFilterActive(true); cleanLoaded(m).finally(() => setNetFilterActive(false)).catch(e => chrome.runtime.sendMessage({ type: "LOADED_ITEM", itemId: "", runToken: m.runToken, result: { errors: 1, message: `Loaded-page scan error: ${e.message}` } })); respond({ ok: true }); return true; }
   if (m.type === "CHECK_PAGE") { if (/\/status\/\d+/.test(location.pathname)) chrome.runtime.sendMessage({ type: "PAGE_READY" }).catch(() => {}); respond({ ok: true }); return; }
-  if (m.type === "PROCESS") { run(m).then(result => chrome.runtime.sendMessage({ type: "ITEM_RESULT", itemId: m.item.id, runToken: m.runToken, result })).catch(e => chrome.runtime.sendMessage({ type: "ITEM_RESULT", itemId: m.item.id, runToken: m.runToken, result: { errors: 1, message: `Page processing error: ${e.message}` } })); respond({ ok: true }); return true; }
+  if (m.type === "PROCESS") { setNetFilterActive(true); run(m).then(result => chrome.runtime.sendMessage({ type: "ITEM_RESULT", itemId: m.item.id, runToken: m.runToken, result })).catch(e => chrome.runtime.sendMessage({ type: "ITEM_RESULT", itemId: m.item.id, runToken: m.runToken, result: { errors: 1, message: `Page processing error: ${e.message}` } })); respond({ ok: true }); return true; }
 });
 if (/\/status\/\d+/.test(location.pathname)) {
   chrome.runtime.sendMessage({ type: "PAGE_READY" }).catch(() => {});
